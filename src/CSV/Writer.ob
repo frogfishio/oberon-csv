@@ -1,0 +1,79 @@
+MODULE CSV.Writer;
+
+CONST
+  Ok* = 0; InvalidState* = 1; InvalidRange* = 2;
+  TooManyColumns* = 3; NoSpace* = 4; Incomplete* = 5;
+
+TYPE Writer* = RECORD
+  active: BOOLEAN;
+  separator: BYTE;
+  columns, prior: INTEGER
+END;
+
+PROCEDURE Init*(VAR w: Writer; separator: BYTE; maxColumns: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := (separator # 34) & (separator # 13) & (separator # 10) & (maxColumns > 0);
+  IF ok THEN
+    w.active := TRUE; w.separator := separator; w.columns := maxColumns; w.prior := 0
+  END
+RETURN ok
+END Init;
+
+(* Spend bounded capacity without forming an unchecked encoded length. *)
+PROCEDURE Reserve(VAR room: INTEGER; n: INTEGER; VAR fits: BOOLEAN);
+BEGIN
+  IF room < n THEN fits := FALSE ELSE DEC(room, n) END
+END Reserve;
+
+PROCEDURE Append*(VAR w: Writer; src: ARRAY OF BYTE; start, count: INTEGER;
+                  last: BOOLEAN; VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+VAR i, room, status: INTEGER; b: BYTE; quote, fits: BOOLEAN;
+BEGIN
+  IF ~w.active THEN status := InvalidState
+  ELSIF (start < 0) OR (start > LEN(src)) OR (count < 0) OR (count > LEN(src) - start)
+        OR (used < 0) OR (used > LEN(dst)) THEN status := InvalidRange
+  ELSIF ~last & (w.prior = w.columns - 1) THEN status := TooManyColumns
+  ELSE
+    room := LEN(dst) - used; fits := TRUE; quote := FALSE;
+    Reserve(room, count, fits);
+    IF w.prior > 0 THEN Reserve(room, 1, fits) END;
+    IF last THEN Reserve(room, 2, fits) END;
+    i := 0;
+    WHILE (i < count) & fits DO
+      b := src[start+i];
+      IF (b = w.separator) OR (b = 34) OR (b = 13) OR (b = 10) THEN quote := TRUE END;
+      IF b = 34 THEN Reserve(room, 1, fits) END;
+      INC(i)
+    END;
+    IF quote THEN Reserve(room, 2, fits) END;
+    IF ~fits THEN status := NoSpace
+    ELSE
+      IF w.prior > 0 THEN dst[used] := w.separator; INC(used) END;
+      IF quote THEN dst[used] := 34; INC(used) END;
+      i := 0;
+      WHILE i < count DO
+        b := src[start+i]; dst[used] := b; INC(used);
+        IF b = 34 THEN dst[used] := b; INC(used) END;
+        INC(i)
+      END;
+      IF quote THEN dst[used] := 34; INC(used) END;
+      IF last THEN
+        dst[used] := 13; dst[used+1] := 10; INC(used, 2); w.prior := 0
+      ELSE INC(w.prior)
+      END;
+      status := Ok
+    END
+  END
+RETURN status
+END Append;
+
+PROCEDURE Finish*(w: Writer): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~w.active THEN status := InvalidState
+  ELSIF w.prior # 0 THEN status := Incomplete
+  ELSE status := Ok END
+RETURN status
+END Finish;
+END CSV.Writer.

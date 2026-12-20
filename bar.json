@@ -1,0 +1,41 @@
+{
+  "format": "oberon.bar/1",
+  "promises": [
+    { "id": "READ", "statement": "Decodes a stream cut into any chunks and keeps each field's row, column and position.",
+      "clients": ["self"], "faults": ["reader-quote", "field-start"] },
+    { "id": "RECOVER", "statement": "Names bad input and where it is, changes nothing the caller holds, and allows the documented retries.",
+      "clients": ["self"], "faults": ["error-at"] },
+    { "id": "WRITE", "statement": "Emits a whole field or changes nothing, so a short buffer can be retried.",
+      "clients": ["self"], "faults": ["writer-space", "writer-quote", "writer-cr", "writer-lf"] },
+    { "id": "ROW", "statement": "Holds every row to its width and keeps empty fields.",
+      "clients": ["self"], "faults": ["row-width", "empty-final"] }
+  ],
+  "clients": [
+    { "id": "self", "package": "tests", "profiles": ["debug", "optimized", "heap-free"] }
+  ],
+  "faults": [
+    { "id": "reader-quote", "file": "src/CSV.ob", "client": "self",
+      "old": "Store(s, scratch, b); s.mode := Quoted", "new": "s.mode := Quoted", "caught": { "exit": 41 } },
+    { "id": "field-start", "file": "src/CSV.ob", "client": "self",
+      "old": "item.start := s.first;", "new": "item.start := 0;",
+      "caught": { "at": "ASSERT((item.start = 2) & (item.count = 5))" } },
+    { "id": "error-at", "file": "src/CSV.ob", "client": "self",
+      "old": "Fail(s, TooLong, s.offset - 1)", "new": "Fail(s, TooLong, s.offset)",
+      "caught": { "at": "ASSERT((result = status) & (CSV.ErrorAt(s) = at) & (item.row = 99))" } },
+    { "id": "row-width", "file": "src/CSV.ob", "client": "self",
+      "old": "IF s.prior = s.columns - 1 THEN Fail", "new": "IF s.prior = s.columns THEN Fail",
+      "caught": { "at": "ASSERT((result = status) & (CSV.ErrorAt(s) = at) & (item.row = 99))" } },
+    { "id": "empty-final", "file": "src/CSV.ob", "client": "self",
+      "old": "IF (s.prior > 0) OR (s.offset > s.first) THEN", "new": "IF s.offset > s.first THEN",
+      "caught": { "at": "ASSERT((seen = 3) & (CSV.Finish(s, item) = CSV.Ready))" } },
+    { "id": "writer-space", "file": "src/CSV/Writer.ob", "client": "self",
+      "old": "IF ~fits THEN status := NoSpace", "new": "IF ~fits THEN used := 0; status := NoSpace", "caught": { "exit": 42 } },
+    { "id": "writer-quote", "file": "src/CSV/Writer.ob", "client": "self",
+      "old": "IF b = 34 THEN dst", "new": "IF b = 0 THEN dst", "caught": { "exit": 43 } },
+    { "id": "writer-cr", "file": "src/CSV/Writer.ob", "client": "self",
+      "old": " OR (b = 13)", "new": "", "caught": { "exit": 44 } },
+    { "id": "writer-lf", "file": "src/CSV/Writer.ob", "client": "self",
+      "old": " OR (b = 10)", "new": "", "caught": { "exit": 45 } }
+  ],
+  "example": { "package": "examples", "main": "examples/Main.ob", "profile": "heap-free" }
+}

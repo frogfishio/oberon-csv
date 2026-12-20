@@ -1,0 +1,127 @@
+MODULE CSV;
+
+CONST
+  Ready* = 0; NeedInput* = 1; End* = 2;
+  InvalidRange* = 3; InvalidState* = 4; ShortBuffer* = 5;
+  BadQuote* = 6; BadEnding* = 7; Unterminated* = 8;
+  TooLong* = 9; TooManyColumns* = 10; Overflow* = 11;
+  Comma* = 44; Tab* = 9;
+  MaxOffset = 9223372036854775807;
+  Initial = 0; Plain = 1; Quoted = 2; AfterQuote = 3; AfterCR = 4;
+
+TYPE
+  Scanner* = RECORD
+    active, done: BOOLEAN;
+    separator: BYTE;
+    capacity, columns, mode, used, offset, first, rows, prior: INTEGER;
+    failure, at: INTEGER
+  END;
+  Field* = RECORD
+    row*, column*, start*, count*: INTEGER;
+    last*: BOOLEAN
+  END;
+
+PROCEDURE Reset*(VAR s: Scanner; separator: BYTE; maxBytes, maxColumns: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := (separator # 34) & (separator # 13) & (separator # 10)
+        & (maxBytes >= 0) & (maxColumns > 0);
+  IF ok THEN
+    s.active := TRUE; s.done := FALSE;
+    s.separator := separator; s.capacity := maxBytes; s.columns := maxColumns;
+    s.mode := Initial; s.used := 0; s.offset := 0; s.first := 0;
+    s.rows := 0; s.prior := 0; s.failure := 0; s.at := -1
+  END
+RETURN ok
+END Reset;
+
+PROCEDURE ErrorAt*(s: Scanner): INTEGER;
+VAR pos: INTEGER;
+BEGIN
+  pos := -1;
+  IF s.failure # 0 THEN pos := s.at END
+RETURN pos
+END ErrorAt;
+
+PROCEDURE Fail(VAR s: Scanner; status, pos: INTEGER);
+BEGIN s.failure := status; s.at := pos
+END Fail;
+
+PROCEDURE Store(VAR s: Scanner; VAR scratch: ARRAY OF BYTE; b: BYTE);
+BEGIN
+  IF s.used = s.capacity THEN Fail(s, TooLong, s.offset - 1)
+  ELSE scratch[s.used] := b; INC(s.used)
+  END
+END Store;
+
+(* A row starts with the first consumed byte. For a final empty field,
+   prior commas still count as input. Numbering therefore fits in INTEGER. *)
+PROCEDURE Emit(VAR s: Scanner; VAR item: Field; last: BOOLEAN);
+BEGIN
+  item.row := s.rows + 1; item.column := s.prior + 1;
+  item.start := s.first; item.count := s.used; item.last := last;
+  s.used := 0; s.mode := Initial; s.first := s.offset;
+  IF last THEN INC(s.rows); s.prior := 0 ELSE INC(s.prior) END
+END Emit;
+
+PROCEDURE Next*(VAR s: Scanner; src: ARRAY OF BYTE; VAR pos: INTEGER; limit: INTEGER;
+                VAR scratch: ARRAY OF BYTE; VAR item: Field): INTEGER;
+VAR b: BYTE; status: INTEGER;
+BEGIN
+  IF ~s.active THEN status := InvalidState
+  ELSIF s.failure # 0 THEN status := s.failure
+  ELSIF (pos < 0) OR (limit < pos) OR (limit > LEN(src)) THEN status := InvalidRange
+  ELSIF s.done THEN
+    IF pos = limit THEN status := End ELSE status := InvalidState END
+  ELSIF LEN(scratch) < s.capacity THEN status := ShortBuffer
+  ELSE
+    status := NeedInput;
+    WHILE (pos < limit) & (status = NeedInput) DO
+      IF s.offset = MaxOffset THEN Fail(s, Overflow, s.offset)
+      ELSE
+        b := src[pos]; INC(pos); INC(s.offset);
+        IF s.mode = Quoted THEN
+          IF b = 34 THEN s.mode := AfterQuote ELSE Store(s, scratch, b) END
+        ELSIF s.mode = AfterCR THEN
+          IF b = 10 THEN Emit(s, item, TRUE); status := Ready
+          ELSE Fail(s, BadEnding, s.offset - 2)
+          END
+        ELSIF b = s.separator THEN
+          IF s.prior = s.columns - 1 THEN Fail(s, TooManyColumns, s.offset - 1)
+          ELSE Emit(s, item, FALSE); status := Ready
+          END
+        ELSIF b = 13 THEN s.mode := AfterCR
+        ELSIF b = 10 THEN Emit(s, item, TRUE); status := Ready
+        ELSIF b = 34 THEN
+          IF s.mode = Initial THEN s.mode := Quoted
+          ELSIF s.mode = AfterQuote THEN Store(s, scratch, b); s.mode := Quoted
+          ELSE Fail(s, BadQuote, s.offset - 1)
+          END
+        ELSIF s.mode = AfterQuote THEN Fail(s, BadQuote, s.offset - 1)
+        ELSE s.mode := Plain; Store(s, scratch, b)
+        END
+      END;
+      IF s.failure # 0 THEN status := s.failure END
+    END
+  END
+RETURN status
+END Next;
+
+PROCEDURE Finish*(VAR s: Scanner; VAR item: Field): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~s.active THEN status := InvalidState
+  ELSIF s.failure # 0 THEN status := s.failure
+  ELSIF s.done THEN status := End
+  ELSIF s.mode = Quoted THEN Fail(s, Unterminated, s.offset); status := s.failure
+  ELSIF s.mode = AfterCR THEN Fail(s, BadEnding, s.offset - 1); status := s.failure
+  ELSE
+    s.done := TRUE;
+    IF (s.prior > 0) OR (s.offset > s.first) THEN
+      Emit(s, item, TRUE); status := Ready
+    ELSE status := End
+    END
+  END
+RETURN status
+END Finish;
+END CSV.
