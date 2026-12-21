@@ -1,16 +1,25 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+(** Write CSV one whole field at a time, without allocating. *)
 MODULE CSV.Writer;
 
+(* A name this module shares with CSV has the same value there. *)
 CONST
-  Ok* = 0; InvalidState* = 1; InvalidRange* = 2;
-  TooManyColumns* = 3; NoSpace* = 4; Incomplete* = 5;
+  Ok* = 0; InvalidRange* = 3; InvalidState* = 4;
+  TooManyColumns* = 10; NoSpace* = 11; Incomplete* = 12;
 
-TYPE Writer* = RECORD
+TYPE
+(** One file being written. Reset starts it. *)
+Writer* = RECORD
   active: BOOLEAN;
   separator: BYTE;
   columns, prior: INTEGER
 END;
 
-PROCEDURE Init*(VAR w: Writer; separator: BYTE; maxColumns: INTEGER): BOOLEAN;
+(** Start a new file. separator is any byte but a quote, CR or LF, and
+    maxColumns the widest row to write. Returns FALSE, and leaves w as it was,
+    for arguments it cannot use. *)
+PROCEDURE Reset*(VAR w: Writer; separator: BYTE; maxColumns: INTEGER): BOOLEAN;
 VAR ok: BOOLEAN;
 BEGIN
   ok := (separator # 34) & (separator # 13) & (separator # 10) & (maxColumns > 0);
@@ -18,14 +27,34 @@ BEGIN
     w.active := TRUE; w.separator := separator; w.columns := maxColumns; w.prior := 0
   END
 RETURN ok
-END Init;
+END Reset;
 
-(* Spend bounded capacity without forming an unchecked encoded length. *)
+(* Take n from room. The whole length is never added up, so it cannot overflow. *)
 PROCEDURE Reserve(VAR room: INTEGER; n: INTEGER; VAR fits: BOOLEAN);
 BEGIN
   IF room < n THEN fits := FALSE ELSE DEC(room, n) END
 END Reserve;
 
+(* Whether b is byte number k, from 0, of a byte order mark. *)
+PROCEDURE IsMark(k: INTEGER; b: BYTE): BOOLEAN;
+BEGIN
+  RETURN (k = 0) & (b = 239) OR (k = 1) & (b = 187) OR (k = 2) & (b = 191)
+END IsMark;
+
+PROCEDURE BeginsWithMark(src: ARRAY OF BYTE; start, count: INTEGER): BOOLEAN;
+VAR k: INTEGER; whole: BOOLEAN;
+BEGIN
+  k := 0; whole := FALSE;
+  WHILE (k < count) & IsMark(k, src[start+k]) DO whole := src[start+k] = 191; INC(k) END
+RETURN whole
+END BeginsWithMark;
+
+(** Add one field, count bytes of src from start, to dst at used, and move used
+    past it. last ends the row. It is quoted only if it holds the separator, a
+    quote, CR or LF, begins with a byte order mark, or is all there is in its
+    row and empty. Anything but Ok changed nothing. NoSpace: write out the first
+    used bytes of dst, set used to 0 and append the field again; 2 * count + 5
+    bytes always hold it. src and dst must be different arrays. *)
 PROCEDURE Append*(VAR w: Writer; src: ARRAY OF BYTE; start, count: INTEGER;
                   last: BOOLEAN; VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
 VAR i, room, status: INTEGER; b: BYTE; quote, fits: BOOLEAN;
@@ -35,7 +64,11 @@ BEGIN
         OR (used < 0) OR (used > LEN(dst)) THEN status := InvalidRange
   ELSIF ~last & (w.prior = w.columns - 1) THEN status := TooManyColumns
   ELSE
-    room := LEN(dst) - used; fits := TRUE; quote := FALSE;
+    (* A row that is one empty field is written "", because a blank line is
+       a row that many readers skip. A byte order mark is quoted, because at the
+       start of a file readers take it away. *)
+    room := LEN(dst) - used; fits := TRUE; quote := last & (w.prior = 0) & (count = 0);
+    IF BeginsWithMark(src, start, count) THEN quote := TRUE END;
     Reserve(room, count, fits);
     IF w.prior > 0 THEN Reserve(room, 1, fits) END;
     IF last THEN Reserve(room, 2, fits) END;
@@ -68,6 +101,7 @@ BEGIN
 RETURN status
 END Append;
 
+(** Ok if the file can end here, Incomplete in the middle of a row. *)
 PROCEDURE Finish*(w: Writer): INTEGER;
 VAR status: INTEGER;
 BEGIN

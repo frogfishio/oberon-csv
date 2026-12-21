@@ -1,6 +1,5 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.0
 
-- Provide a bounded transactional CSV writer alongside the streaming reader.
-- License the package under MIT.
+- The first version: a streaming reader and an all-or-nothing writer.
