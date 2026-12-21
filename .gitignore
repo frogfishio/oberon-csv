@@ -2,3 +2,6 @@
 /packages/
 */packages/
 *.bin
+QUALIFICATION.md
+/evidence/
+/*HANDOFF.md
