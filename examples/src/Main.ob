@@ -1,0 +1,47 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+(* Write a small table as CSV, then read it back field by field. *)
+IMPORT CSV, W := CSV.Writer, IO, C := IO.Console, Text, Bytes;
+
+VAR file: ARRAY 256 OF BYTE;   (* the CSV text *)
+    size: INTEGER;             (* how much of it is used *)
+
+PROCEDURE Add(VAR w: W.Writer; value: STRING; last: BOOLEAN);
+VAR bytes: BYTES; cell: ARRAY 64 OF BYTE; i: INTEGER;
+BEGIN
+  bytes := Text.Encode(value);
+  FOR i := 0 TO LEN(bytes) - 1 DO cell[i] := bytes[i] END;
+  ASSERT(W.Append(w, cell, 0, LEN(bytes), last, file, size) = W.Ok)
+END Add;
+
+PROCEDURE Write;
+VAR w: W.Writer;
+BEGIN
+  ASSERT(W.Reset(w, CSV.Comma, 2)); size := 0;
+  Add(w, "name", FALSE);          Add(w, "quote", TRUE);
+  Add(w, "Ada", FALSE);           Add(w, "It can do \"anything\"", TRUE);
+  Add(w, "Hopper, Grace", FALSE); Add(w, "Ask forgiveness", TRUE);
+  ASSERT(W.Finish(w) = W.Ok)
+END Write;
+
+PROCEDURE Read;
+VAR scan: CSV.Scanner; field: CSV.Field; cell: ARRAY 64 OF BYTE;
+    pos, status, at: INTEGER; used: Bytes.Range; value: STRING;
+BEGIN
+  ASSERT(CSV.Reset(scan, CSV.Comma, LEN(cell), 2)); pos := 0;
+  status := CSV.Next(scan, file, pos, size, cell, field);
+  WHILE status = CSV.Ready DO
+    ASSERT(Bytes.Prefix(cell, field.count, used) & (Text.DecodeField(cell, used, value, at) = 0));
+    ASSERT(C.PrintLine(Text.FromInt(field.row) + "." + Text.FromInt(field.column) + " " + value) = IO.Ok);
+    status := CSV.Next(scan, file, pos, size, cell, field)
+  END;
+  ASSERT(CSV.Finish(scan, field) = CSV.End)
+END Read;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Write; Read;
+  RETURN 0
+END main;
+END Main.

@@ -1,0 +1,74 @@
+{
+  "format": "oberon.bar/1",
+  "promises": [
+    { "id": "READ", "statement": "Decodes a stream cut into any chunks and keeps each field's row, column and position. A byte order mark at the start of the file is not part of the first field, unless the separator is one of its bytes.",
+      "clients": ["self"], "faults": ["reader-quote", "field-start", "byte-order-mark", "mark-separator"] },
+    { "id": "RECOVER", "statement": "Names bad input and where it is, hands back no field for it, and allows the documented retries.",
+      "clients": ["self", "copy"], "faults": ["error-at"] },
+    { "id": "WRITE", "statement": "Emits a whole field or changes nothing, so a short buffer can be retried. A field that begins with a byte order mark is quoted, so that a reader gives it back whole.",
+      "clients": ["self"], "faults": ["writer-space", "writer-quote", "mark-quoted", "writer-cr", "writer-lf"] },
+    { "id": "ROW", "statement": "Refuses a row wider than the caller allows, and tells an empty field from a blank line in both directions.",
+      "clients": ["self"], "faults": ["row-width", "empty-final", "empty-row", "blank-line"] }
+  ],
+  "clients": [
+    { "id": "self", "package": "tests", "profiles": ["debug", "optimized", "heap-free"] },
+    { "id": "copy", "package": "examples/copy", "profiles": ["debug", "optimized"],
+      "input": "a,\"b\"\n\n\"say \"\"hi\"\"\",\"1,5\"", "output": "a,b\r\n\"\"\r\n\"say \"\"hi\"\"\",\"1,5\"\r\n" }
+  ],
+  "faults": [
+    { "id": "reader-quote", "file": "src/CSV.ob", "client": "self",
+      "old": "Store(s, scratch, b); s.mode := Quoted", "new": "s.mode := Quoted", "caught": { "at": "ASSERT((field.count = 3) & (scratch[0] = 97)" } },
+    { "id": "byte-order-mark", "file": "src/CSV.ob", "client": "self",
+      "old": "s.used := 0; s.mode := Initial; s.first := s.offset\n  ELSE", "new": "s.used := 0; s.mode := Initial\n  ELSE",
+      "caught": { "at": "ASSERT((f.start = 3) & (f.count = 1) & f.quoted" } },
+    { "id": "mark-separator", "file": "src/CSV.ob", "client": "self",
+      "old": "(b # s.separator) & IsMark(s.mark, b)", "new": "IsMark(s.mark, b)",
+      "caught": { "at": "(f.count = k) & ~f.last" } },
+    { "id": "mark-quoted", "file": "src/CSV/Writer.ob", "client": "self",
+      "old": "IF BeginsWithMark(src, start, count) THEN quote := TRUE END;", "new": "",
+      "caught": { "at": "IF third = 3 THEN ASSERT((used = 7) & (out[0] = 34))" } },
+    { "id": "field-start", "file": "src/CSV.ob", "client": "self",
+      "old": "field.start := s.first;", "new": "field.start := 0;",
+      "caught": { "at": "ASSERT((item.start = 2) & (item.count = 5))" } },
+    { "id": "error-at", "file": "src/CSV.ob", "client": "self",
+      "old": "Fail(s, TooLong, s.offset - 1)", "new": "Fail(s, TooLong, s.offset)",
+      "caught": { "at": "ASSERT((result = status) & (CSV.ErrorAt(s) = at) & (item.row = 99))" } },
+    { "id": "row-width", "file": "src/CSV.ob", "client": "self",
+      "old": "IF s.prior = s.columns - 1 THEN Fail", "new": "IF s.prior = s.columns THEN Fail",
+      "caught": { "at": "ASSERT((result = status) & (CSV.ErrorAt(s) = at) & (item.row = 99))" } },
+    { "id": "empty-final", "file": "src/CSV.ob", "client": "self",
+      "old": "IF (s.prior > 0) OR (s.offset > s.first) THEN", "new": "IF s.offset > s.first THEN",
+      "caught": { "at": "ASSERT((seen = 3) & (CSV.Finish(s, item) = CSV.Ready))" } },
+    { "id": "blank-line", "file": "src/CSV.ob", "client": "self",
+      "old": "s.mode := Quoted; s.quoted := TRUE", "new": "s.mode := Quoted",
+      "caught": { "at": "(f.count = 0) & f.last & f.quoted)" } },
+    { "id": "empty-row", "file": "src/CSV/Writer.ob", "client": "self",
+      "old": "quote := last & (w.prior = 0) & (count = 0);", "new": "quote := FALSE;",
+      "caught": { "at": "ASSERT((used = 4) & (dst[0] = 34) & (dst[1] = 34)" } },
+    { "id": "writer-space", "file": "src/CSV/Writer.ob", "client": "self",
+      "old": "IF ~fits THEN status := NoSpace", "new": "IF ~fits THEN used := 0; status := NoSpace", "caught": { "at": "W.Append(w, src, 0, 3, TRUE, small, used) = W.NoSpace) & (used = 1)" } },
+    { "id": "writer-quote", "file": "src/CSV/Writer.ob", "client": "self",
+      "old": "IF b = 34 THEN dst", "new": "IF b = 0 THEN dst", "caught": { "at": "W.Append(w, src, 0, 3, TRUE, large, used) = W.Ok) & (used = 8)" } },
+    { "id": "writer-cr", "file": "src/CSV/Writer.ob", "client": "self",
+      "old": " OR (b = 13)", "new": "", "caught": { "at": "ASSERT(SingleEnding(13))" } },
+    { "id": "writer-lf", "file": "src/CSV/Writer.ob", "client": "self",
+      "old": " OR (b = 10)", "new": "", "caught": { "at": "ASSERT(SingleEnding(10))" } }
+  ],
+  "example": { "package": "examples", "main": "examples/src/Main.ob", "profile": "optimized" },
+  "unnoticed": [
+    {"file": "src/CSV.ob", "was": "IF room > s.capacity - from THEN room := s.capacity - from END;", "now": "IF room >= s.capacity - from THEN room := s.capacity - from END;", "why": "When the two are equal, the assignment stores the value that is already there."},
+    {"file": "src/CSV.ob", "was": "separator := s.separator; ordinary := TRUE;", "now": "separator := s.separator; ordinary := FALSE;", "why": "It only turns the fast path off for plain text. Next then takes each byte itself, with the same result, more slowly."}
+  ],
+  "performance": [
+    { "id": "read", "statement": "Reads at least 60 MB of ordinary CSV a second on one core, in memory that does not grow with the file.",
+      "package": "benchmarks/read", "unit": "MB", "small": 50, "large": 200, "at_least": 60, "memory_kb": 2000 },
+    { "id": "write", "statement": "Writes at least 60 MB of ordinary CSV a second on one core, in memory that does not grow with the file.",
+      "package": "benchmarks/write", "unit": "MB", "small": 50, "large": 200, "at_least": 60, "memory_kb": 2000 }
+  ],
+  "jobs": [
+    {"id": "total", "ask": "input.txt is a CSV file of orders, read from standard input. Print the number of orders, a space, and the sum of the `amount` column. The first row is a header and is not an order. Customers may contain commas, quotes and line breaks.", "input": "order,customer,amount\r\n1,\"Smith, John\",40\r\n2,\"O\"\"Neil\",2\r\n3,\"Two\r\nLines Ltd\",100\r\n", "expect": "3 142"},
+    {"id": "convert", "ask": "Standard input holds a tab-separated table. Write it to standard output as comma-separated CSV, quoting only what must be quoted. Rows end in CR LF on output.", "input": "id\tnote\n1\tplain\n2\thas, comma\n3\t\"quoted \"\"here\"\"\"\n4\t\n", "expect": "id,note\r\n1,plain\r\n2,\"has, comma\"\r\n3,\"quoted \"\"here\"\"\"\r\n4,\r"},
+    {"id": "broken", "ask": "Standard input holds a CSV file that is damaged. Print one line: `bad at byte N`, where N is the zero-based position at which the library says the file is wrong. If a file is not damaged, the program must print `good` instead.", "input": "id,name\n1,fine\n2,\"opened and never closed\n3,lost\n", "expect": "bad at byte 17"},
+    {"id": "columns", "ask": "Standard input holds a CSV table of cities. Print the `city` and `people` columns of every row but the header, one row to a line, as: the city, a colon, a space, the people. The program must work however the input is cut up, so read it in pieces of at most 7 bytes.", "input": "city,country,people,area\nOslo,Norway,709000,454\n\"Washington, D.C.\",USA,689545,177\nNuuk,Greenland,19872,690\n", "expect": "Oslo: 709000\nWashington, D.C.: 689545\nNuuk: 19872"}
+  ]
+}

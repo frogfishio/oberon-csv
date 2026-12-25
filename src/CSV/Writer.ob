@@ -1,0 +1,113 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+(** Write CSV one whole field at a time, without allocating. *)
+MODULE CSV.Writer;
+
+(* A name this module shares with CSV has the same value there. *)
+CONST
+  Ok* = 0; InvalidRange* = 3; InvalidState* = 4;
+  TooManyColumns* = 10; NoSpace* = 11; Incomplete* = 12;
+
+TYPE
+(** One file being written. Reset starts it. *)
+Writer* = RECORD
+  active: BOOLEAN;
+  separator: BYTE;
+  columns, prior: INTEGER
+END;
+
+(** Start a new file. separator is any byte but a quote, CR or LF, and
+    maxColumns the widest row to write. Returns FALSE, and leaves w as it was,
+    for arguments it cannot use. *)
+PROCEDURE Reset*(VAR w: Writer; separator: BYTE; maxColumns: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := (separator # 34) & (separator # 13) & (separator # 10) & (maxColumns > 0);
+  IF ok THEN
+    w.active := TRUE; w.separator := separator; w.columns := maxColumns; w.prior := 0
+  END
+RETURN ok
+END Reset;
+
+(* Take n from room. The whole length is never added up, so it cannot overflow. *)
+PROCEDURE Reserve(VAR room: INTEGER; n: INTEGER; VAR fits: BOOLEAN);
+BEGIN
+  IF room < n THEN fits := FALSE ELSE DEC(room, n) END
+END Reserve;
+
+(* Whether b is byte number k, from 0, of a byte order mark. *)
+PROCEDURE IsMark(k: INTEGER; b: BYTE): BOOLEAN;
+BEGIN
+  RETURN (k = 0) & (b = 239) OR (k = 1) & (b = 187) OR (k = 2) & (b = 191)
+END IsMark;
+
+PROCEDURE BeginsWithMark(src: ARRAY OF BYTE; start, count: INTEGER): BOOLEAN;
+VAR k: INTEGER; whole: BOOLEAN;
+BEGIN
+  k := 0; whole := FALSE;
+  WHILE (k < count) & IsMark(k, src[start+k]) DO whole := src[start+k] = 191; INC(k) END
+RETURN whole
+END BeginsWithMark;
+
+(** Add one field, count bytes of src from start, to dst at used, and move used
+    past it. last ends the row. It is quoted only if it holds the separator, a
+    quote, CR or LF, begins with a byte order mark, or is all there is in its
+    row and empty. Anything but Ok changed nothing. NoSpace: write out the first
+    used bytes of dst, set used to 0 and append the field again; 2 * count + 5
+    bytes always hold it. src and dst must be different arrays. *)
+PROCEDURE Append*(VAR w: Writer; src: ARRAY OF BYTE; start, count: INTEGER;
+                  last: BOOLEAN; VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+VAR i, room, status: INTEGER; b: BYTE; quote, fits: BOOLEAN;
+BEGIN
+  IF ~w.active THEN status := InvalidState
+  ELSIF (start < 0) OR (start > LEN(src)) OR (count < 0) OR (count > LEN(src) - start)
+        OR (used < 0) OR (used > LEN(dst)) THEN status := InvalidRange
+  ELSIF ~last & (w.prior = w.columns - 1) THEN status := TooManyColumns
+  ELSE
+    (* A row that is one empty field is written "", because a blank line is
+       a row that many readers skip. A byte order mark is quoted, because at the
+       start of a file readers take it away. *)
+    room := LEN(dst) - used; fits := TRUE; quote := last & (w.prior = 0) & (count = 0);
+    IF BeginsWithMark(src, start, count) THEN quote := TRUE END;
+    Reserve(room, count, fits);
+    IF w.prior > 0 THEN Reserve(room, 1, fits) END;
+    IF last THEN Reserve(room, 2, fits) END;
+    i := 0;
+    WHILE (i < count) & fits DO
+      b := src[start+i];
+      IF (b = w.separator) OR (b = 34) OR (b = 13) OR (b = 10) THEN quote := TRUE END;
+      IF b = 34 THEN Reserve(room, 1, fits) END;
+      INC(i)
+    END;
+    IF quote THEN Reserve(room, 2, fits) END;
+    IF ~fits THEN status := NoSpace
+    ELSE
+      IF w.prior > 0 THEN dst[used] := w.separator; INC(used) END;
+      IF quote THEN dst[used] := 34; INC(used) END;
+      i := 0;
+      WHILE i < count DO
+        b := src[start+i]; dst[used] := b; INC(used);
+        IF b = 34 THEN dst[used] := b; INC(used) END;
+        INC(i)
+      END;
+      IF quote THEN dst[used] := 34; INC(used) END;
+      IF last THEN
+        dst[used] := 13; dst[used+1] := 10; INC(used, 2); w.prior := 0
+      ELSE INC(w.prior)
+      END;
+      status := Ok
+    END
+  END
+RETURN status
+END Append;
+
+(** Ok if the file can end here, Incomplete in the middle of a row. *)
+PROCEDURE Finish*(w: Writer): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~w.active THEN status := InvalidState
+  ELSIF w.prior # 0 THEN status := Incomplete
+  ELSE status := Ok END
+RETURN status
+END Finish;
+END CSV.Writer.
