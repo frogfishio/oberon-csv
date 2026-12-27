@@ -1,0 +1,11 @@
+[package]
+name = "@oberon/csv"
+version = "1.0.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+description = "Read and write CSV of any size in memory that does not grow with the file: a streaming reader and an all-or-nothing writer."
+keywords = ["oberon", "oberon-07z", "csv", "tsv", "parser", "streaming"]
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+files = ["src/**", "README.md", "LIMITS.md", "LICENSE"]

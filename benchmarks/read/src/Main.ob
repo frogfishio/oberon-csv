@@ -1,0 +1,87 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+(* Read as many megabytes of CSV as the argument says, in 4 KB pieces, the way
+   a file arrives, and look at every field. *)
+IMPORT CSV, W := CSV.Writer, Process, Text, Time, IO, C := IO.Console;
+
+CONST Megabyte = 1000000;
+VAR table: ARRAY Megabyte OF BYTE; size: INTEGER;
+    cells: ARRAY 6 OF ARRAY 32 OF BYTE; counts: ARRAY 6 OF INTEGER;
+
+PROCEDURE Cell(column: INTEGER; value: STRING);
+VAR bytes: BYTES; i: INTEGER;
+BEGIN
+  bytes := Text.Encode(value); counts[column] := LEN(bytes);
+  FOR i := 0 TO LEN(bytes) - 1 DO cells[column][i] := bytes[i] END
+END Cell;
+
+(* An order as shops export it: numbers, dates, an empty cell, and text that
+   needs quoting. *)
+PROCEDURE Prepare;
+BEGIN
+  Cell(0, "10293"); Cell(1, "Smith, John"); Cell(2, "2026-12-20");
+  Cell(3, "said \"hi\""); Cell(4, ""); Cell(5, "41.50")
+END Prepare;
+
+(* Fill the table with whole rows until no more fit. *)
+PROCEDURE Fill(VAR w: W.Writer);
+VAR column, status: INTEGER;
+BEGIN
+  size := 0; status := W.Ok;
+  WHILE (status = W.Ok) & (size < Megabyte - 100) DO
+    column := 0;
+    WHILE (column < 6) & (status = W.Ok) DO
+      status := W.Append(w, cells[column], 0, counts[column], column = 5, table, size); INC(column)
+    END
+  END;
+  ASSERT((status = W.Ok) & (W.Finish(w) = W.Ok))
+END Fill;
+
+PROCEDURE Amount(): INTEGER;
+VAR text: STRING; value, at: INTEGER;
+BEGIN
+  ASSERT(Process.Argument(0, text) = Process.Ok);
+  ASSERT(Text.ParseInt(text, value, at) = 0)
+  RETURN value
+END Amount;
+
+PROCEDURE Read(times: INTEGER);
+VAR scan: CSV.Scanner; f: CSV.Field; cell: ARRAY 64 OF BYTE;
+    i, pos, limit, status, fields, rows: INTEGER;
+BEGIN
+  fields := 0; rows := 0;
+  FOR i := 1 TO times DO
+    ASSERT(CSV.Reset(scan, CSV.Comma, LEN(cell), 6)); pos := 0; limit := 0;
+    WHILE pos < size DO
+      limit := pos + 4096; IF limit > size THEN limit := size END;
+      status := CSV.Next(scan, table, pos, limit, cell, f);
+      WHILE status = CSV.Ready DO
+        INC(fields); IF f.last THEN INC(rows) END;
+        status := CSV.Next(scan, table, pos, limit, cell, f)
+      END;
+      ASSERT(status = CSV.NeedInput)
+    END;
+    ASSERT(CSV.Finish(scan, f) = CSV.End)
+  END;
+  ASSERT((rows > 0) & (fields = rows * 6))
+END Read;
+
+PROCEDURE Report(megabytes: INTEGER; clock: Time.Clock; start: Time.Instant);
+VAR took: Time.Duration; ms: INTEGER;
+BEGIN
+  ASSERT(Time.Since(clock, start, took)); ms := Time.InMilliseconds(took) + 1;
+  ASSERT(C.PrintLine(Text.FromInt(megabytes * 1000 DIV ms) + " MB a second") = IO.Ok)
+END Report;
+
+PROCEDURE main(): INTEGER;
+VAR w: W.Writer; clock: Time.Clock; start: Time.Instant; n: INTEGER;
+BEGIN
+  Prepare; ASSERT(W.Reset(w, CSV.Comma, 6)); n := Amount();
+  Fill(w);
+  Time.System(clock); Time.Now(clock, start);
+  Read(n);
+  Report(n, clock, start);
+  RETURN 0
+END main;
+END Main.

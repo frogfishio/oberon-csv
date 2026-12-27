@@ -1,0 +1,508 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT CSV, W := CSV.Writer;
+
+PROCEDURE Check(index: INTEGER; item: CSV.Field; buf: ARRAY OF BYTE);
+BEGIN
+  ASSERT(item.row = index DIV 2 + 1);
+  ASSERT(item.column = index MOD 2 + 1);
+  ASSERT(item.last = ODD(index));
+  CASE index OF
+    0: ASSERT((item.start = 0) & (item.count = 1) & (buf[0] = 97))
+  | 1: ASSERT((item.start = 2) & (item.count = 5));
+       ASSERT((buf[0] = 98) & (buf[1] = 13) & (buf[2] = 10));
+       ASSERT((buf[3] = 34) & (buf[4] = 99))
+  | 2: ASSERT((item.start = 12) & (item.count = 0))
+  | 3: ASSERT((item.start = 13) & (item.count = 0))
+  END
+END Check;
+
+(* All partitions of a,"b<CR><LF>""c"<CR><LF>, including one-byte reads. *)
+PROCEDURE Partitions;
+VAR data: ARRAY 13 OF BYTE; chunk: ARRAY 14 OF BYTE; buf: ARRAY 5 OF BYTE;
+    s: CSV.Scanner; item: CSV.Field; mask, i, pos, end, status, seen: INTEGER;
+BEGIN
+  data[0] := 97; data[1] := 44; data[2] := 34; data[3] := 98;
+  data[4] := 13; data[5] := 10; data[6] := 34; data[7] := 34;
+  data[8] := 99; data[9] := 34; data[10] := 13; data[11] := 10; data[12] := 44;
+  FOR mask := 0 TO 4095 DO
+    ASSERT(CSV.Reset(s, CSV.Comma, 5, 2));
+    end := 1; seen := 0;
+    FOR i := 0 TO 12 DO
+      chunk[end] := data[i]; INC(end);
+      IF (i = 12) OR ODD(ASR(mask, i)) THEN
+        pos := 1; status := CSV.Next(s, chunk, pos, end, buf, item);
+        WHILE status = CSV.Ready DO
+          Check(seen, item, buf); INC(seen);
+          status := CSV.Next(s, chunk, pos, end, buf, item)
+        END;
+        ASSERT((pos = end) & (status = CSV.NeedInput)); end := 1
+      END
+    END;
+    ASSERT((seen = 3) & (CSV.Finish(s, item) = CSV.Ready));
+    Check(seen, item, buf); ASSERT(CSV.Finish(s, item) = CSV.End);
+    ASSERT((CSV.Finish(s, item) = CSV.End) & (CSV.ErrorAt(s) = -1))
+  END
+END Partitions;
+
+PROCEDURE Failure(a, b, c: BYTE; cap, status, at: INTEGER);
+VAR s: CSV.Scanner; item: CSV.Field; pos, result: INTEGER;
+    data: ARRAY 3 OF BYTE; buf: ARRAY 3 OF BYTE;
+BEGIN
+  data[0] := a; data[1] := b; data[2] := c;
+  ASSERT(CSV.Reset(s, CSV.Comma, cap, 1));
+  item.row := 99; item.column := 98; item.start := 97; item.count := 96;
+  item.last := TRUE; item.quoted := TRUE; pos := 0;
+  result := CSV.Next(s, data, pos, 3, buf, item);
+  IF result = CSV.NeedInput THEN result := CSV.Finish(s, item) END;
+  ASSERT((result = status) & (CSV.ErrorAt(s) = at) & (item.row = 99));
+  ASSERT(CSV.Finish(s, item) = status);
+  ASSERT((CSV.Next(s, data, pos, 3, buf, item) = status) & (item.row = 99));
+  ASSERT((item.column = 98) & (item.start = 97) & (item.count = 96) & item.last & item.quoted)
+END Failure;
+
+(* A piece that fills its array to the last byte and stops inside a field. *)
+PROCEDURE FullPiece(first: BYTE; count: INTEGER);
+VAR s: CSV.Scanner; f: CSV.Field; pos: INTEGER; data, buf: ARRAY 3 OF BYTE;
+BEGIN
+  data[0] := first; data[1] := 98; data[2] := 99; pos := 0;
+  ASSERT(CSV.Reset(s, CSV.Comma, 3, 1));
+  ASSERT((CSV.Next(s, data, pos, 3, buf, f) = CSV.NeedInput) & (pos = 3));
+  IF first = 34 THEN data[0] := 34; pos := 0;
+    ASSERT((CSV.Next(s, data, pos, 1, buf, f) = CSV.NeedInput) & (pos = 1))
+  END;
+  ASSERT((CSV.Finish(s, f) = CSV.Ready) & (f.count = count) & f.last);
+  ASSERT((buf[count - 2] = 98) & (buf[count - 1] = 99))
+END FullPiece;
+
+PROCEDURE Edges;
+VAR s: CSV.Scanner; f: CSV.Field; pos: INTEGER;
+    input: ARRAY 4 OF BYTE; buf: ARRAY 2 OF BYTE; tiny: ARRAY 1 OF BYTE;
+BEGIN
+  ASSERT(CSV.Finish(s, f) = CSV.InvalidState);
+  ASSERT(CSV.Reset(s, CSV.Tab, 2, 2));
+  ASSERT(CSV.Finish(s, f) = CSV.End);
+  ASSERT(CSV.Next(s, input, pos, 4, buf, f) = CSV.InvalidState);
+  ASSERT(CSV.Reset(s, CSV.Tab, 2, 2));
+  input[0] := 0; input[1] := 255; input[2] := 9; input[3] := 10;
+  f.row := 77; tiny[0] := 78;
+  ASSERT(CSV.Next(s, input, pos, 4, tiny, f) = CSV.ShortBuffer);
+  ASSERT((tiny[0] = 78) & (pos = 0) & (f.row = 77));
+  ASSERT(CSV.Next(s, input, pos, 5, buf, f) = CSV.InvalidRange);
+  ASSERT(CSV.Next(s, input, pos, 1, buf, f) = CSV.NeedInput);
+  tiny[0] := 78;
+  ASSERT(CSV.Next(s, input, pos, 4, tiny, f) = CSV.ShortBuffer);
+  ASSERT((pos = 1) & (tiny[0] = 78) & (buf[0] = 0) & (f.row = 77));
+  ASSERT(~CSV.Reset(s, 34, 2, 2)); ASSERT(~CSV.Reset(s, 13, 2, 2)); ASSERT(~CSV.Reset(s, 10, 2, 2));
+  ASSERT(~CSV.Reset(s, 44, -1, 2));
+  ASSERT(~CSV.Reset(s, 44, 2, 0));
+  ASSERT(CSV.Next(s, input, pos, 0, buf, f) = CSV.InvalidRange);
+  pos := -1; ASSERT((CSV.Next(s, input, pos, 1, buf, f) = CSV.InvalidRange) & (pos = -1)); pos := 1;
+  ASSERT((pos = 1) & (f.row = 77));
+  ASSERT(CSV.Next(s, input, pos, 4, buf, f) = CSV.Ready);
+  ASSERT((pos = 3) & (f.count = 2) & (buf[0] = 0) & (buf[1] = 255));
+  ASSERT(CSV.Next(s, input, pos, 4, buf, f) = CSV.Ready);
+  ASSERT(f.last & (f.count = 0) & (f.column = 2));
+  ASSERT(CSV.Finish(s, f) = CSV.End);
+  input[0] := 34; input[1] := 34; pos := 0;
+  ASSERT(CSV.Reset(s, CSV.Comma, 0, 1));
+  ASSERT(CSV.Next(s, input, pos, 2, buf, f) = CSV.NeedInput);
+  ASSERT((CSV.Finish(s, f) = CSV.Ready) & (f.count = 0) & f.last);
+  ASSERT(CSV.Finish(s, f) = CSV.End)
+END Edges;
+
+PROCEDURE SplitError;
+VAR scan, copy: CSV.Scanner; f: CSV.Field; pos: INTEGER;
+    a, b: ARRAY 4 OF BYTE; buf, saved: ARRAY 3 OF BYTE;
+BEGIN
+  ASSERT(CSV.Reset(scan, CSV.Comma, 3, 2));
+  a[0] := 97; a[1] := 10; a[2] := 98; a[3] := 13;
+  ASSERT(CSV.Next(scan, a, pos, 4, buf, f) = CSV.Ready);
+  ASSERT(f.last & (f.row = 1) & (f.count = 1));
+  ASSERT(CSV.Next(scan, a, pos, 4, buf, f) = CSV.NeedInput);
+  copy := scan; saved := buf;
+  b[2] := 99; pos := 2;
+  ASSERT(CSV.Next(scan, b, pos, 3, buf, f) = CSV.BadEnding);
+  ASSERT((CSV.ErrorAt(scan) = 3) & (pos = 3) & (f.row = 1));
+  b[2] := 10; pos := 2;
+  ASSERT(CSV.Next(copy, b, pos, 3, saved, f) = CSV.Ready);
+  ASSERT((f.row = 2) & f.last & (f.start = 2) & (f.count = 1) & (saved[0] = 98));
+  ASSERT((CSV.ErrorAt(copy) = -1) & (CSV.ErrorAt(scan) = 3));
+  ASSERT(CSV.Reset(scan, CSV.Comma, 3, 2));
+  ASSERT(CSV.ErrorAt(scan) = -1)
+END SplitError;
+
+(* Test each line-ending byte alone, including refusal and every split. *)
+PROCEDURE SingleEnding(b: BYTE): BOOLEAN;
+VAR w: W.Writer; scan: CSV.Scanner; f: CSV.Field;
+    src, buf: ARRAY 1 OF BYTE; short: ARRAY 4 OF BYTE; exact: ARRAY 5 OF BYTE;
+    used, i, split, pass, pos, limit, seen, status: INTEGER; ok: BOOLEAN;
+BEGIN
+  src[0] := b; used := 0; ok := W.Reset(w, CSV.Comma, 1);
+  FOR i := 0 TO 3 DO short[i] := 77 END;
+  status := W.Append(w, src, 0, 1, TRUE, short, used);
+  ok := ok & (status = W.NoSpace) & (used = 0) & (W.Finish(w) = W.Ok);
+  FOR i := 0 TO 3 DO ok := ok & (short[i] = 77) END;
+  FOR i := 0 TO 4 DO exact[i] := 78 END;
+  status := W.Append(w, src, 0, 1, TRUE, exact, used);
+  ok := ok & (status = W.Ok) & (used = 5) & (W.Finish(w) = W.Ok);
+  ok := ok & (exact[0] = 34) & (exact[1] = b) & (exact[2] = 34) &
+        (exact[3] = 13) & (exact[4] = 10);
+  IF ok THEN
+    FOR split := 0 TO 5 DO
+      ok := CSV.Reset(scan, CSV.Comma, 1, 1) & ok; pos := 0; seen := 0;
+      FOR pass := 0 TO 1 DO
+        IF pass = 0 THEN limit := split ELSE limit := 5 END;
+        status := CSV.Next(scan, exact, pos, limit, buf, f);
+        WHILE status = CSV.Ready DO
+          ok := ok & (seen = 0) & (f.row = 1) & (f.column = 1) & f.last &
+                (f.start = 0) & (f.count = 1) & (buf[0] = b);
+          INC(seen); status := CSV.Next(scan, exact, pos, limit, buf, f)
+        END;
+        ok := ok & (status = CSV.NeedInput) & (pos = limit)
+      END;
+      ok := ok & (seen = 1) & (CSV.Finish(scan, f) = CSV.End)
+    END
+  END
+RETURN ok
+END SingleEnding;
+
+(* The shortest cases, by hand: a doubled quote in, a doubled quote out. *)
+PROCEDURE Quotes;
+VAR scan: CSV.Scanner; field: CSV.Field; w: W.Writer;
+    raw: ARRAY 7 OF BYTE; scratch: ARRAY 4 OF BYTE; small: ARRAY 3 OF BYTE;
+    src: ARRAY 3 OF BYTE; large: ARRAY 9 OF BYTE; pos, used, i: INTEGER;
+BEGIN
+  raw[0] := 34; raw[1] := 97; raw[2] := 34; raw[3] := 34;
+  raw[4] := 98; raw[5] := 34; raw[6] := 10; pos := 0;
+  ASSERT(CSV.Reset(scan, CSV.Comma, 4, 2));
+  ASSERT(CSV.Next(scan, raw, pos, 7, scratch, field) = CSV.Ready);
+  ASSERT((field.count = 3) & (scratch[0] = 97) & (scratch[1] = 34) & (scratch[2] = 98));
+  ASSERT(W.Reset(w, CSV.Comma, 2));
+  src[0] := 100; src[1] := 34; src[2] := 101;
+  FOR i := 0 TO 2 DO small[i] := 77 END; used := 1;
+  ASSERT((W.Append(w, src, 0, 3, TRUE, small, used) = W.NoSpace) & (used = 1));
+  ASSERT((small[0] = 77) & (small[1] = 77) & (small[2] = 77));
+  used := 0;
+  ASSERT((W.Append(w, src, 0, 3, TRUE, large, used) = W.Ok) & (used = 8));
+  ASSERT((large[0] = 34) & (large[1] = 100) & (large[2] = 34) & (large[3] = 34));
+  ASSERT((large[4] = 101) & (large[5] = 34) & (large[6] = 13) & (large[7] = 10));
+  ASSERT(SingleEnding(13));
+  ASSERT(SingleEnding(10))
+END Quotes;
+
+(* A blank line, a quoted empty field, and an unclosed quote further in. *)
+PROCEDURE Empties;
+VAR s: CSV.Scanner; f: CSV.Field; pos, i: INTEGER;
+    data: ARRAY 6 OF BYTE; buf: ARRAY 1 OF BYTE;
+BEGIN
+  data[0] := 10; data[1] := 34; data[2] := 34; data[3] := 10; data[4] := 10; data[5] := 34; pos := 0;
+  ASSERT(CSV.Reset(s, CSV.Comma, 1, 1));
+  ASSERT((CSV.Next(s, data, pos, 6, buf, f) = CSV.Ready) & (f.count = 0) & f.last & ~f.quoted);
+  ASSERT((CSV.Next(s, data, pos, 6, buf, f) = CSV.Ready) & (f.count = 0) & f.last & f.quoted);
+  ASSERT((CSV.Next(s, data, pos, 6, buf, f) = CSV.Ready) & (f.row = 3) & ~f.quoted);
+  ASSERT(CSV.Next(s, data, pos, 6, buf, f) = CSV.NeedInput);
+  ASSERT((CSV.Finish(s, f) = CSV.Unterminated) & (CSV.ErrorAt(s) = 5));
+  (* A byte after a closing quote is refused there too. *)
+  data[2] := 10; data[3] := 34; data[4] := 34; data[5] := 97; data[1] := 10; pos := 0;
+  ASSERT(CSV.Reset(s, CSV.Comma, 1, 1));
+  FOR i := 1 TO 3 DO ASSERT(CSV.Next(s, data, pos, 6, buf, f) = CSV.Ready) END;
+  ASSERT((CSV.Next(s, data, pos, 6, buf, f) = CSV.BadQuote) & (CSV.ErrorAt(s) = 5));
+  (* Starting again forgets the open quote. *)
+  ASSERT(CSV.Reset(s, CSV.Comma, 1, 1)); pos := 0;
+  ASSERT((CSV.Next(s, data, pos, 6, buf, f) = CSV.Ready) & (f.row = 1) & ~f.quoted)
+END Empties;
+
+(* A byte order mark, cut everywhere, before a quote, a field or nothing. *)
+PROCEDURE Marks;
+VAR s: CSV.Scanner; f: CSV.Field; w: W.Writer; pos, cut, third, status, used: INTEGER;
+    data: ARRAY 7 OF BYTE; buf: ARRAY 4 OF BYTE; out: ARRAY 8 OF BYTE;
+BEGIN
+  data[0] := 239; data[1] := 187; data[2] := 191; data[3] := 34; data[4] := 97; data[5] := 34; data[6] := 10;
+  FOR cut := 0 TO 5 DO
+    ASSERT(CSV.Reset(s, CSV.Comma, 4, 1)); pos := 0;
+    ASSERT((CSV.Next(s, data, pos, cut, buf, f) = CSV.NeedInput) & (pos = cut));
+    ASSERT(CSV.Next(s, data, pos, 7, buf, f) = CSV.Ready);
+    ASSERT((f.start = 3) & (f.count = 1) & f.quoted & (buf[0] = 97) & (f.row = 1));
+    ASSERT(CSV.Finish(s, f) = CSV.End)
+  END;
+  (* The mark alone is an empty file. Part of one is data. *)
+  FOR cut := 1 TO 3 DO
+    ASSERT(CSV.Reset(s, CSV.Comma, 4, 1)); pos := 0;
+    ASSERT(CSV.Next(s, data, pos, cut, buf, f) = CSV.NeedInput);
+    status := CSV.Finish(s, f);
+    IF cut = 3 THEN ASSERT(status = CSV.End)
+    ELSE ASSERT((status = CSV.Ready) & (f.start = 0) & (f.count = cut) & (buf[0] = 239)) END
+  END;
+  (* One wrong byte in any place, and it is data too. *)
+  FOR third := 0 TO 2 DO
+    data[0] := 239; data[1] := 187; data[2] := 191; data[3] := 97; data[third] := 98;
+    ASSERT(CSV.Reset(s, CSV.Comma, 4, 1)); pos := 0;
+    ASSERT(CSV.Next(s, data, pos, 4, buf, f) = CSV.NeedInput);
+    ASSERT((CSV.Finish(s, f) = CSV.Ready) & (f.count = 4) & (buf[third] = 98) & (f.start = 0))
+  END;
+  (* A field limit counts only data. The whole mark is none; part of it is. *)
+  data[0] := 239; data[1] := 187; data[2] := 191; data[3] := 97;
+  FOR third := 0 TO 2 DO
+    ASSERT(CSV.Reset(s, CSV.Comma, third, 1)); pos := 0;
+    ASSERT(CSV.Next(s, data, pos, 3, buf, f) = CSV.NeedInput);
+    status := CSV.Next(s, data, pos, 4, buf, f);
+    IF third = 0 THEN ASSERT((status = CSV.TooLong) & (CSV.ErrorAt(s) = 3))
+    ELSE ASSERT((status = CSV.NeedInput) & (CSV.Finish(s, f) = CSV.Ready) & (f.count = 1) & (buf[0] = 97)) END;
+    FOR cut := 1 TO 2 DO
+      ASSERT(CSV.Reset(s, CSV.Comma, third, 1)); pos := 0;
+      ASSERT(CSV.Next(s, data, pos, cut, buf, f) = CSV.NeedInput);
+      status := CSV.Finish(s, f);
+      IF cut > third THEN ASSERT((status = CSV.TooLong) & (CSV.ErrorAt(s) = third))
+      ELSE ASSERT((status = CSV.Ready) & (f.count = cut)) END;
+      data[cut] := 10;
+      ASSERT(CSV.Reset(s, CSV.Comma, third, 1)); pos := 0;
+      status := CSV.Next(s, data, pos, 4, buf, f);
+      IF cut > third THEN ASSERT((status = CSV.TooLong) & (CSV.ErrorAt(s) = third))
+      ELSE ASSERT((status = CSV.Ready) & (f.count = cut) & (buf[0] = 239)) END;
+      data[1] := 187; data[2] := 191
+    END
+  END;
+  (* A cell that begins with a mark is quoted, and so comes back whole. *)
+  FOR third := 0 TO 3 DO
+    data[0] := 239; data[1] := 187; data[2] := 191; data[third] := 97;
+    ASSERT(W.Reset(w, CSV.Comma, 1)); used := 0;
+    ASSERT(W.Append(w, data, 0, 3, TRUE, out, used) = W.Ok);
+    IF third = 3 THEN ASSERT((used = 7) & (out[0] = 34)) ELSE ASSERT((used = 5) & (out[0] = data[0])) END;
+    ASSERT(CSV.Reset(s, CSV.Comma, 4, 1)); pos := 0;
+    ASSERT((CSV.Next(s, out, pos, used, buf, f) = CSV.Ready) & (f.count = 3) & (buf[2] = data[2]))
+  END;
+  (* Further on it is data: in the second row, and in a quoted field. *)
+  data[0] := 10; data[1] := 239; data[2] := 187; data[3] := 191;
+  ASSERT(CSV.Reset(s, CSV.Comma, 4, 1)); pos := 0;
+  ASSERT(CSV.Next(s, data, pos, 4, buf, f) = CSV.Ready);
+  ASSERT(CSV.Next(s, data, pos, 4, buf, f) = CSV.NeedInput);
+  ASSERT((CSV.Finish(s, f) = CSV.Ready) & (f.count = 3) & (f.start = 1));
+  data[0] := 34;
+  ASSERT(CSV.Reset(s, CSV.Comma, 4, 1)); pos := 0;
+  ASSERT(CSV.Next(s, data, pos, 4, buf, f) = CSV.NeedInput);
+  data[0] := 34; pos := 0;
+  ASSERT(CSV.Next(s, data, pos, 1, buf, f) = CSV.NeedInput);
+  ASSERT((CSV.Finish(s, f) = CSV.Ready) & (f.count = 3) & f.quoted)
+END Marks;
+
+(* Part of a mark in arrays that hold not a byte more than they must. *)
+PROCEDURE ShortMarks;
+VAR s: CSV.Scanner; f: CSV.Field; w: W.Writer; pos, used: INTEGER;
+    part: ARRAY 2 OF BYTE; one: ARRAY 1 OF BYTE; out: ARRAY 9 OF BYTE;
+BEGIN
+  part[0] := 239; part[1] := 187; pos := 0; used := 0;
+  ASSERT(CSV.Reset(s, CSV.Comma, 1, 1));
+  ASSERT(CSV.Next(s, part, pos, 2, one, f) = CSV.NeedInput);
+  ASSERT((CSV.Finish(s, f) = CSV.TooLong) & (CSV.ErrorAt(s) = 1));
+  ASSERT(W.Reset(w, CSV.Comma, 1));
+  ASSERT((W.Append(w, part, 0, 2, TRUE, out, used) = W.Ok) & (used = 4) & (out[0] = 239))
+END ShortMarks;
+
+(* A separator that is a byte of the mark separates, also at the start. *)
+PROCEDURE MarkSeparators;
+VAR s: CSV.Scanner; f: CSV.Field; w: W.Writer; k, pos, used: INTEGER;
+    mark: ARRAY 3 OF BYTE; buf: ARRAY 3 OF BYTE; out: ARRAY 12 OF BYTE;
+BEGIN
+  mark[0] := 239; mark[1] := 187; mark[2] := 191;
+  FOR k := 0 TO 2 DO
+    (* The first field is what comes before that byte in a mark. *)
+    ASSERT(W.Reset(w, mark[k], 2)); used := 0;
+    ASSERT(W.Append(w, mark, 0, k, FALSE, out, used) = W.Ok);
+    ASSERT(W.Append(w, mark, 0, 1, TRUE, out, used) = W.Ok);
+    ASSERT(CSV.Reset(s, mark[k], 3, 2)); pos := 0;
+    ASSERT((CSV.Next(s, out, pos, used, buf, f) = CSV.Ready) & (f.count = k) & ~f.last);
+    ASSERT((CSV.Next(s, out, pos, used, buf, f) = CSV.Ready) & (f.count = 1) & f.last & (buf[0] = 239));
+    ASSERT(CSV.Finish(s, f) = CSV.End)
+  END
+END MarkSeparators;
+
+(* A scanner or writer left in the middle of something starts again clean. *)
+PROCEDURE Reuse;
+VAR scan: CSV.Scanner; f: CSV.Field; w: W.Writer; pos, used: INTEGER;
+    data: ARRAY 4 OF BYTE; buf: ARRAY 3 OF BYTE; out: ARRAY 4 OF BYTE;
+BEGIN
+  data[0] := 97; data[1] := 44; data[2] := 34; data[3] := 98; pos := 0;
+  ASSERT(CSV.Reset(scan, CSV.Comma, 3, 2));
+  ASSERT(CSV.Next(scan, data, pos, 4, buf, f) = CSV.Ready);
+  ASSERT(CSV.Next(scan, data, pos, 4, buf, f) = CSV.NeedInput);
+  ASSERT(CSV.Finish(scan, f) = CSV.Unterminated);
+  ASSERT(CSV.Reset(scan, CSV.Comma, 3, 2)); pos := 0;
+  ASSERT(CSV.Next(scan, data, pos, 1, buf, f) = CSV.NeedInput);
+  ASSERT(CSV.Finish(scan, f) = CSV.Ready);
+  ASSERT((f.row = 1) & (f.column = 1) & (f.start = 0) & (f.count = 1) & (buf[0] = 97));
+  ASSERT(CSV.Finish(scan, f) = CSV.End);
+  (* After a whole file, and in its second row. *)
+  ASSERT(CSV.Reset(scan, CSV.Comma, 3, 2)); data[1] := 10; pos := 0;
+  ASSERT(CSV.Next(scan, data, pos, 2, buf, f) = CSV.Ready);
+  ASSERT(CSV.Reset(scan, CSV.Comma, 3, 2)); pos := 0;
+  ASSERT((CSV.Next(scan, data, pos, 2, buf, f) = CSV.Ready) & (f.row = 1) & (f.start = 0));
+
+  ASSERT(W.Reset(w, CSV.Comma, 2)); used := 0;
+  ASSERT(W.Append(w, data, 0, 1, FALSE, out, used) = W.Ok);
+  ASSERT(W.Reset(w, CSV.Comma, 2) & (W.Finish(w) = W.Ok)); used := 0;
+  ASSERT((W.Append(w, data, 0, 1, TRUE, out, used) = W.Ok) & (used = 3) & (out[0] = 97));
+
+  ASSERT((W.InvalidRange = CSV.InvalidRange) & (W.InvalidState = CSV.InvalidState));
+  ASSERT(W.TooManyColumns = CSV.TooManyColumns)
+END Reuse;
+
+PROCEDURE SampleCheck(index: INTEGER; field: CSV.Field; buf: ARRAY OF BYTE);
+BEGIN
+  ASSERT((field.row = 1) & (field.column = index + 1));
+  CASE index OF
+    0: ASSERT((field.start = 0) & (field.count = 1) & ~field.last & (buf[0] = 97))
+  | 1: ASSERT((field.start = 2) & (field.count = 4) & ~field.last);
+       ASSERT((buf[0] = 98) & (buf[1] = 13) & (buf[2] = 10) & (buf[3] = 99))
+  | 2: ASSERT((field.start = 9) & (field.count = 3) & field.last);
+       ASSERT((buf[0] = 100) & (buf[1] = 34) & (buf[2] = 101))
+  END
+END SampleCheck;
+
+(* Exercise every two-chunk split, including both ends and inside CRLF. *)
+PROCEDURE SampleSplits(data: ARRAY OF BYTE; length: INTEGER);
+VAR scan: CSV.Scanner; field: CSV.Field; buf: ARRAY 8 OF BYTE;
+    split, pass, pos, limit, seen, status: INTEGER;
+BEGIN
+  FOR split := 0 TO length DO
+    ASSERT(CSV.Reset(scan, CSV.Comma, 8, 3)); seen := 0; pos := 0;
+    FOR pass := 0 TO 1 DO
+      IF pass = 0 THEN limit := split ELSE limit := length END;
+      status := CSV.Next(scan, data, pos, limit, buf, field);
+      WHILE status = CSV.Ready DO
+        SampleCheck(seen, field, buf); INC(seen);
+        status := CSV.Next(scan, data, pos, limit, buf, field)
+      END;
+      ASSERT((status = CSV.NeedInput) & (pos = limit))
+    END;
+    ASSERT((seen = 3) & (CSV.Finish(scan, field) = CSV.End))
+  END
+END SampleSplits;
+
+PROCEDURE WriterCases;
+VAR w: W.Writer; scan: CSV.Scanner; f: CSV.Field;
+    payload: ARRAY 8 OF BYTE; dst: ARRAY 64 OF BYTE; expected: ARRAY 17 OF BYTE;
+    tiny: ARRAY 3 OF BYTE; almost: ARRAY 7 OF BYTE; partial: ARRAY 4 OF BYTE; exact: ARRAY 5 OF BYTE;
+    buf: ARRAY 8 OF BYTE; used, n, i, pos, status: INTEGER;
+BEGIN
+  ASSERT(W.Finish(w) = W.InvalidState);
+  ASSERT(~W.Reset(w, 34, 2)); ASSERT(~W.Reset(w, 13, 2));
+  ASSERT(~W.Reset(w, 10, 2)); ASSERT(~W.Reset(w, CSV.Comma, 0));
+  ASSERT(W.Reset(w, CSV.Comma, 3));
+  FOR i := 0 TO LEN(dst)-1 DO dst[i] := 111 END;
+  payload[0] := 97; used := 0;
+  ASSERT(W.Append(w, payload, -1, 1, FALSE, dst, used) = W.InvalidRange);
+  ASSERT((used = 0) & (dst[0] = 111));
+  ASSERT(W.Append(w, payload, 9, 0, FALSE, dst, used) = W.InvalidRange);
+  ASSERT(W.Append(w, payload, 1, 9223372036854775807, FALSE, dst, used) = W.InvalidRange);
+  used := -1; ASSERT(W.Append(w, payload, 0, 1, FALSE, dst, used) = W.InvalidRange);
+  ASSERT((used = -1) & (dst[0] = 111));
+  used := 65; ASSERT(W.Append(w, payload, 0, 1, FALSE, dst, used) = W.InvalidRange);
+  ASSERT((used = 65) & (dst[0] = 111));
+  (* Exactly full is not a mistake: the caller empties it and tries again. *)
+  used := 64; ASSERT(W.Append(w, payload, 0, 1, FALSE, dst, used) = W.NoSpace);
+  ASSERT((used = 64) & (dst[0] = 111)); used := 0;
+  ASSERT(W.Append(w, payload, 0, 1, FALSE, dst, used) = W.Ok);
+  ASSERT(W.Finish(w) = W.Incomplete);
+  ASSERT(~W.Reset(w, 34, 2)); ASSERT(W.Finish(w) = W.Incomplete);
+  payload[0] := 98; payload[1] := 13; payload[2] := 10; payload[3] := 99;
+  ASSERT(W.Append(w, payload, 0, 4, FALSE, dst, used) = W.Ok);
+  payload[0] := 100; payload[1] := 34; payload[2] := 101;
+  ASSERT(W.Append(w, payload, 0, 3, TRUE, dst, used) = W.Ok);
+  ASSERT(W.Finish(w) = W.Ok); ASSERT(used = 17);
+  expected[0] := 97; expected[1] := 44; expected[2] := 34; expected[3] := 98;
+  expected[4] := 13; expected[5] := 10; expected[6] := 99; expected[7] := 34;
+  expected[8] := 44; expected[9] := 34; expected[10] := 100; expected[11] := 34;
+  expected[12] := 34; expected[13] := 101; expected[14] := 34; expected[15] := 13; expected[16] := 10;
+  FOR i := 0 TO 16 DO ASSERT(dst[i] = expected[i]) END;
+  FOR i := 17 TO LEN(dst)-1 DO ASSERT(dst[i] = 111) END;
+  SampleSplits(expected, 17); SampleSplits(dst, used);
+
+  (* Both capacities split an encoded field: inside doubled quote, then final LF. *)
+  ASSERT(W.Reset(w, CSV.Comma, 1));
+  FOR i := 0 TO 2 DO tiny[i] := 71 END; used := 0;
+  ASSERT(W.Append(w, payload, 0, 3, TRUE, tiny, used) = W.NoSpace);
+  ASSERT(used = 0); FOR i := 0 TO 2 DO ASSERT(tiny[i] = 71) END;
+  FOR i := 0 TO 6 DO almost[i] := 72 END;
+  ASSERT(W.Append(w, payload, 0, 3, TRUE, almost, used) = W.NoSpace);
+  ASSERT(used = 0); FOR i := 0 TO 6 DO ASSERT(almost[i] = 72) END;
+  ASSERT(W.Append(w, payload, 0, 3, TRUE, dst, used) = W.Ok);
+  ASSERT((used = 8) & (W.Finish(w) = W.Ok));
+  FOR i := 0 TO 7 DO ASSERT(dst[i] = expected[i + 9]) END;
+
+  (* Retry a second field into exact capacity including its separator. *)
+  ASSERT(W.Reset(w, CSV.Comma, 2)); used := 0;
+  FOR i := 0 TO 3 DO partial[i] := 73 END; payload[0] := 97;
+  ASSERT(W.Append(w, payload, 0, 1, FALSE, partial, used) = W.Ok);
+  ASSERT((used = 1) & (partial[0] = 97) & (W.Finish(w) = W.Incomplete));
+  payload[0] := 98;
+  ASSERT(W.Append(w, payload, 0, 1, TRUE, partial, used) = W.NoSpace);
+  ASSERT((used = 1) & (partial[0] = 97));
+  FOR i := 1 TO 3 DO ASSERT(partial[i] = 73) END;
+  ASSERT(W.Finish(w) = W.Incomplete);
+  FOR i := 0 TO 4 DO exact[i] := 73 END; exact[0] := partial[0];
+  ASSERT(W.Append(w, payload, 0, 1, TRUE, exact, used) = W.Ok);
+  ASSERT((used = 5) & (exact[0] = 97) & (exact[1] = 44) & (exact[2] = 98) &
+         (exact[3] = 13) & (exact[4] = 10) & (W.Finish(w) = W.Ok));
+
+  (* Empty final field survives the reader. *)
+  ASSERT(W.Reset(w, CSV.Comma, 2)); used := 0; payload[0] := 97;
+  ASSERT(W.Append(w, payload, 0, 1, FALSE, dst, used) = W.Ok);
+  ASSERT(W.Append(w, payload, 0, 0, TRUE, dst, used) = W.Ok);
+  ASSERT((used = 4) & (dst[0] = 97) & (dst[1] = 44) & (dst[2] = 13) & (dst[3] = 10));
+  ASSERT(CSV.Reset(scan, CSV.Comma, 8, 2)); pos := 0;
+  ASSERT(CSV.Next(scan, dst, pos, used, buf, f) = CSV.Ready);
+  ASSERT((f.count = 1) & ~f.last & (buf[0] = 97));
+  ASSERT(CSV.Next(scan, dst, pos, used, buf, f) = CSV.Ready);
+  ASSERT((f.count = 0) & f.last & (f.column = 2));
+  ASSERT(CSV.Finish(scan, f) = CSV.End);
+
+  (* Enforce row width before output, and retry final column. *)
+  ASSERT(W.Reset(w, CSV.Comma, 1)); used := 0; dst[0] := 79;
+  ASSERT(W.Append(w, payload, 0, 1, FALSE, dst, used) = W.TooManyColumns);
+  ASSERT((used = 0) & (dst[0] = 79));
+  ASSERT(W.Append(w, payload, 0, 1, TRUE, dst, used) = W.Ok);
+  ASSERT(W.Finish(w) = W.Ok);
+
+  (* A row of one empty field is not a blank line, which others skip. *)
+  ASSERT(W.Reset(w, CSV.Comma, 1)); used := 0;
+  ASSERT(W.Append(w, payload, 0, 0, TRUE, dst, used) = W.Ok);
+  ASSERT((used = 4) & (dst[0] = 34) & (dst[1] = 34) & (dst[2] = 13) & (dst[3] = 10));
+  ASSERT(CSV.Reset(scan, CSV.Comma, 8, 1)); pos := 0;
+  ASSERT(CSV.Next(scan, dst, pos, used, buf, f) = CSV.Ready);
+  ASSERT((f.count = 0) & f.last & (f.row = 1) & (f.column = 1));
+  ASSERT(CSV.Finish(scan, f) = CSV.End);
+
+  (* Custom tab delimiter and binary data. *)
+  ASSERT(W.Reset(w, CSV.Tab, 2)); used := 0;
+  payload[0] := 0; payload[1] := 255; payload[2] := 9;
+  ASSERT(W.Append(w, payload, 0, 3, TRUE, dst, used) = W.Ok);
+  ASSERT(CSV.Reset(scan, CSV.Tab, 8, 2)); pos := 0;
+  status := CSV.Next(scan, dst, pos, used, buf, f);
+  ASSERT((status = CSV.Ready) & f.last & (f.count = 3));
+  ASSERT((buf[0] = 0) & (buf[1] = 255) & (buf[2] = 9));
+  ASSERT(CSV.Finish(scan, f) = CSV.End);
+  (* Reuse the writer for another row and a nonzero source interval. *)
+  used := 0; payload[0] := 99; payload[1] := 0; payload[2] := 255;
+  ASSERT(W.Append(w, payload, 1, 2, TRUE, dst, used) = W.Ok);
+  ASSERT((used = 4) & (dst[0] = 0) & (dst[1] = 255) & (dst[2] = 13) & (dst[3] = 10));
+  ASSERT(W.Finish(w) = W.Ok)
+END WriterCases;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Quotes; Partitions; FullPiece(97, 3); FullPiece(34, 2); Edges; SplitError; Empties; Reuse;
+  Failure(97,34,98,3,CSV.BadQuote,1);
+  Failure(34,34,97,3,CSV.BadQuote,2);
+  Failure(34,97,98,3,CSV.Unterminated,0);
+  Failure(44,97,98,3,CSV.TooManyColumns,0);
+  Failure(97,13,98,3,CSV.BadEnding,1);
+  Failure(97,98,13,3,CSV.BadEnding,2);
+  Failure(97,98,99,2,CSV.TooLong,2);
+  Failure(34,34,34,0,CSV.TooLong,2);
+  Failure(97,44,98,3,CSV.TooManyColumns,1);
+  Marks; ShortMarks; MarkSeparators; WriterCases;
+  RETURN 0
+END main;
+END Main.

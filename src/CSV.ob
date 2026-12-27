@@ -1,0 +1,201 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+(** Read CSV of any size in pieces, one field at a time, without allocating. *)
+MODULE CSV;
+
+CONST
+  Ready* = 0; NeedInput* = 1; End* = 2;
+  InvalidRange* = 3; InvalidState* = 4; ShortBuffer* = 5;
+  BadQuote* = 6; BadEnding* = 7; Unterminated* = 8;
+  TooLong* = 9; TooManyColumns* = 10;
+  Comma* = 44; Tab* = 9;
+  Initial = 0; Plain = 1; Quoted = 2; AfterQuote = 3; AfterCR = 4;
+
+TYPE
+  (** One file being read. Reset starts it. Copying it copies the place in the file. *)
+  Scanner* = RECORD
+    active, done, quoted: BOOLEAN;
+    separator: BYTE;
+    capacity, columns, mode, used, offset, first, rows, prior: INTEGER;
+    mark: INTEGER;   (* bytes so far of a byte order mark that is not yet whole *)
+    failure, at: INTEGER
+  END;
+  (** Where a field was. row and column count from 1. start is the position in
+      the file of its first byte, from 0, an opening quote included. count is
+      its length in scratch. last: it ends its row. quoted: it was in quotes. *)
+  Field* = RECORD
+    row*, column*, start*, count*: INTEGER;
+    last*, quoted*: BOOLEAN
+  END;
+
+(** Start a new file. A byte order mark at its start is stepped over. separator
+    is any byte but a quote, CR or LF. maxBytes is the longest field to accept,
+    and maxColumns the widest row. Returns FALSE, and leaves s as it was, for
+    arguments it cannot use. *)
+PROCEDURE Reset*(VAR s: Scanner; separator: BYTE; maxBytes, maxColumns: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := (separator # 34) & (separator # 13) & (separator # 10)
+        & (maxBytes >= 0) & (maxColumns > 0);
+  IF ok THEN
+    s.active := TRUE; s.done := FALSE; s.quoted := FALSE;
+    s.separator := separator; s.capacity := maxBytes; s.columns := maxColumns;
+    s.mode := Initial; s.used := 0; s.offset := 0; s.first := 0;
+    s.rows := 0; s.prior := 0; s.mark := 0; s.failure := 0; s.at := -1
+  END
+RETURN ok
+END Reset;
+
+(** The position in the file of the byte that is wrong: for Unterminated the
+    opening quote, for BadEnding the CR. -1 when nothing in the file stopped
+    the reader. *)
+PROCEDURE ErrorAt*(s: Scanner): INTEGER;
+VAR pos: INTEGER;
+BEGIN
+  pos := -1;
+  IF s.failure # 0 THEN pos := s.at END
+RETURN pos
+END ErrorAt;
+
+PROCEDURE Fail(VAR s: Scanner; status, pos: INTEGER);
+BEGIN s.failure := status; s.at := pos
+END Fail;
+
+PROCEDURE Store(VAR s: Scanner; VAR scratch: ARRAY OF BYTE; b: BYTE);
+BEGIN
+  IF s.used = s.capacity THEN Fail(s, TooLong, s.offset - 1)
+  ELSE scratch[s.used] := b; INC(s.used)
+  END
+END Store;
+
+PROCEDURE Emit(VAR s: Scanner; VAR field: Field; last: BOOLEAN);
+BEGIN
+  field.row := s.rows + 1; field.column := s.prior + 1;
+  field.start := s.first; field.count := s.used; field.last := last;
+  field.quoted := s.quoted; s.quoted := FALSE; s.used := 0; s.mode := Initial; s.first := s.offset;
+  IF last THEN INC(s.rows); s.prior := 0 ELSE INC(s.prior) END
+END Emit;
+
+(* Whether b is byte number k, from 0, of a byte order mark. *)
+PROCEDURE IsMark(k: INTEGER; b: BYTE): BOOLEAN;
+BEGIN
+  RETURN (k = 0) & (b = 239) OR (k = 1) & (b = 187) OR (k = 2) & (b = 191)
+END IsMark;
+
+(* Take b, which carries on a byte order mark at the start of the file. Until the
+   mark is whole it may be data, so as much of it as fits goes to scratch. *)
+PROCEDURE TakeMark(VAR s: Scanner; VAR scratch: ARRAY OF BYTE; b: BYTE);
+BEGIN
+  IF b = 191 THEN (* its last byte *)
+    s.mark := 0; s.used := 0; s.mode := Initial; s.first := s.offset
+  ELSE
+    INC(s.mark); s.mode := Plain;
+    IF s.used < s.capacity THEN scratch[s.used] := b; INC(s.used) END
+  END
+END TakeMark;
+
+(* Part of a mark is data after all, and is it more than a field may hold? *)
+PROCEDURE PartTooLong(s: Scanner): BOOLEAN;
+BEGIN
+  RETURN s.mark > s.capacity
+END PartTooLong;
+
+(* Take the ordinary bytes ahead in one go: inside quotes, all but a quote;
+   outside them, all but a quote, a separator and a row ending. It stops short of
+   every limit and leaves the byte that meets one to Next. *)
+PROCEDURE Run(VAR s: Scanner; src: ARRAY OF BYTE; VAR pos: INTEGER; limit: INTEGER;
+              VAR scratch: ARRAY OF BYTE);
+VAR from, at, to, room: INTEGER; b, separator: BYTE; ordinary: BOOLEAN;
+BEGIN
+  at := pos; from := s.used; to := from; room := limit - at;
+  IF room > s.capacity - from THEN room := s.capacity - from END;
+  room := at + room;
+  IF s.mode = Quoted THEN
+    WHILE (at < room) & (src[at] # 34) DO scratch[to] := src[at]; INC(at); INC(to) END
+  ELSE
+    separator := s.separator; ordinary := TRUE;
+    WHILE ordinary & (at < room) DO
+      b := src[at];
+      ordinary := (b # separator) & (b # 34) & (b # 13) & (b # 10);
+      IF ordinary THEN scratch[to] := b; INC(at); INC(to) END
+    END;
+    IF to > from THEN s.mode := Plain END
+  END;
+  INC(s.offset, at - pos); s.used := to; pos := at
+END Run;
+
+(** Take the next field from src, from pos up to but not including limit, which
+    is a position and not a count. Ready: scratch holds field.count bytes until
+    the next call. NeedInput: every byte was used; call again with the next
+    piece and the same scratch, which may hold the start of a field. End: the
+    file ended at Finish. Anything else is an error. src and scratch must be
+    different arrays, and scratch at least maxBytes long. *)
+PROCEDURE Next*(VAR s: Scanner; src: ARRAY OF BYTE; VAR pos: INTEGER; limit: INTEGER;
+                VAR scratch: ARRAY OF BYTE; VAR field: Field): INTEGER;
+VAR b: BYTE; status: INTEGER;
+BEGIN
+  IF ~s.active THEN status := InvalidState
+  ELSIF s.failure # 0 THEN status := s.failure
+  ELSIF (pos < 0) OR (limit < pos) OR (limit > LEN(src)) THEN status := InvalidRange
+  ELSIF s.done THEN
+    IF pos = limit THEN status := End ELSE status := InvalidState END
+  ELSIF LEN(scratch) < s.capacity THEN status := ShortBuffer
+  ELSE
+    status := NeedInput;
+    WHILE (pos < limit) & (status = NeedInput) DO
+      (* While the file is all mark so far, the next byte may belong to it. *)
+      IF (s.mode < AfterQuote) & (s.mark < s.offset) THEN Run(s, src, pos, limit, scratch) END;
+      IF pos = limit THEN (* all of it was ordinary *)
+      ELSE
+        b := src[pos]; INC(pos); INC(s.offset);
+        IF (s.mark = s.offset - 1) & (b # s.separator) & IsMark(s.mark, b) THEN TakeMark(s, scratch, b)
+        ELSIF (s.mark = s.offset - 1) & PartTooLong(s) THEN Fail(s, TooLong, s.capacity)
+        ELSIF s.mode = Quoted THEN
+          IF b = 34 THEN s.mode := AfterQuote ELSE Store(s, scratch, b) END
+        ELSIF s.mode = AfterCR THEN
+          IF b = 10 THEN Emit(s, field, TRUE); status := Ready
+          ELSE Fail(s, BadEnding, s.offset - 2)
+          END
+        ELSIF b = s.separator THEN
+          IF s.prior = s.columns - 1 THEN Fail(s, TooManyColumns, s.offset - 1)
+          ELSE Emit(s, field, FALSE); status := Ready
+          END
+        ELSIF b = 13 THEN s.mode := AfterCR
+        ELSIF b = 10 THEN Emit(s, field, TRUE); status := Ready
+        ELSIF b = 34 THEN
+          IF s.mode = Initial THEN s.mode := Quoted; s.quoted := TRUE
+          ELSIF s.mode = AfterQuote THEN Store(s, scratch, b); s.mode := Quoted
+          ELSE Fail(s, BadQuote, s.offset - 1)
+          END
+        ELSIF s.mode = AfterQuote THEN Fail(s, BadQuote, s.offset - 1)
+        ELSE s.mode := Plain; Store(s, scratch, b)
+        END
+      END;
+      IF s.failure # 0 THEN status := s.failure END
+    END
+  END
+RETURN status
+END Next;
+
+(** Say that the file has ended. Ready: field is its last field; call again.
+    End: there is no more. Anything else is an error, such as Unterminated for
+    a quote that was never closed. *)
+PROCEDURE Finish*(VAR s: Scanner; VAR field: Field): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~s.active THEN status := InvalidState
+  ELSIF s.failure # 0 THEN status := s.failure
+  ELSIF s.done THEN status := End
+  ELSIF (s.mark = s.offset) & PartTooLong(s) THEN Fail(s, TooLong, s.capacity); status := s.failure
+  ELSIF s.mode = Quoted THEN Fail(s, Unterminated, s.first); status := s.failure
+  ELSIF s.mode = AfterCR THEN Fail(s, BadEnding, s.offset - 1); status := s.failure
+  ELSE
+    s.done := TRUE;
+    IF (s.prior > 0) OR (s.offset > s.first) THEN
+      Emit(s, field, TRUE); status := Ready
+    ELSE status := End
+    END
+  END
+RETURN status
+END Finish;
+END CSV.

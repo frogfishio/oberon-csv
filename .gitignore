@@ -1,0 +1,13 @@
+/.bosun/
+QUALIFICATION.md
+/evidence/
+/*HANDOFF.md
+.observer/
+/.gritpack/
+/packages/
+/gritpack.lock
+/observer.*
+/observations/
+/bar.json
+*/packages/
+*.bin

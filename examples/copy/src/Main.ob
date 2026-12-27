@@ -1,0 +1,57 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+(* Copy CSV from standard input to standard output, one piece at a time. *)
+IMPORT CSV, W := CSV.Writer, IO, C := IO.Console, Bytes, Text;
+
+CONST Longest = 65536;                      (* the longest field we accept *)
+VAR chunk: ARRAY 4096 OF BYTE;              (* a piece of the input *)
+    cell: ARRAY Longest OF BYTE;            (* the field being read *)
+    out: ARRAY 2 * Longest + 5 OF BYTE;     (* output not yet written *)
+    used: INTEGER;                          (* how much of it there is *)
+
+PROCEDURE Flush;
+VAR part: Bytes.Range; sent: INTEGER;
+BEGIN
+  ASSERT(Bytes.Prefix(out, used, part));
+  ASSERT(C.WriteAllRange(C.Stdout, out, part, sent) = IO.Ok);
+  used := 0
+END Flush;
+
+PROCEDURE Copy(VAR w: W.Writer; field: CSV.Field);
+BEGIN
+  IF W.Append(w, cell, 0, field.count, field.last, out, used) = W.NoSpace THEN
+    Flush;
+    ASSERT(W.Append(w, cell, 0, field.count, field.last, out, used) = W.Ok)
+  END
+END Copy;
+
+PROCEDURE main(): INTEGER;
+VAR scan: CSV.Scanner; w: W.Writer; field: CSV.Field;
+    pos, size, got, status, exit: INTEGER;
+BEGIN
+  ASSERT(CSV.Reset(scan, CSV.Comma, Longest, 1000) & W.Reset(w, CSV.Comma, 1000));
+  used := 0; exit := 0;
+  REPEAT
+    got := C.ReadSome(chunk, 0, LEN(chunk), size);
+    IF got = IO.Ok THEN
+      pos := 0;
+      status := CSV.Next(scan, chunk, pos, size, cell, field);
+      WHILE status = CSV.Ready DO
+        Copy(w, field);
+        status := CSV.Next(scan, chunk, pos, size, cell, field)
+      END
+    ELSE
+      ASSERT(got = IO.End);
+      status := CSV.Finish(scan, field);
+      IF status = CSV.Ready THEN Copy(w, field); status := CSV.Finish(scan, field) END
+    END
+  UNTIL status # CSV.NeedInput;
+  Flush;
+  IF status # CSV.End THEN
+    ASSERT(C.ErrorLine("stopped at byte " + Text.FromInt(CSV.ErrorAt(scan))) = IO.Ok);
+    exit := 1
+  END;
+  RETURN exit
+END main;
+END Main.
