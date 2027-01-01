@@ -1,57 +1,42 @@
 (* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
 (* SPDX-License-Identifier: MIT *)
 MODULE Main;
-(* Copy CSV from standard input to standard output, one piece at a time. *)
-IMPORT CSV, W := CSV.Writer, IO, C := IO.Console, Bytes, Text;
+(* Copy CSV from standard input to standard output, record by record, the
+   way RFC 4180 writes it: quoted only where needed, each record ended with
+   CR LF. On bad input, say what and where on standard error and exit 1. *)
+IMPORT CSV, W := CSV.Writer, Regions, Storage, Bytes, IO, C := IO.Console;
 
-CONST Longest = 65536;                      (* the longest field we accept *)
-VAR chunk: ARRAY 4096 OF BYTE;              (* a piece of the input *)
-    cell: ARRAY Longest OF BYTE;            (* the field being read *)
-    out: ARRAY 2 * Longest + 5 OF BYTE;     (* output not yet written *)
-    used: INTEGER;                          (* how much of it there is *)
+VAR chunk: ARRAY 4096 OF BYTE;
 
-PROCEDURE Flush;
-VAR part: Bytes.Range; sent: INTEGER;
+PROCEDURE main*(): INTEGER;
+VAR r: CSV.Reader; w: W.Writer; out: Storage.ByteBuffer; rows: Regions.Owner;
+    rec: CSV.Record; e: CSV.Error; part: Bytes.Range;
+    got, n, used, sent, status, exit: INTEGER;
 BEGIN
-  ASSERT(Bytes.Prefix(out, used, part));
-  ASSERT(C.WriteAllRange(C.Stdout, out, part, sent) = IO.Ok);
-  used := 0
-END Flush;
-
-PROCEDURE Copy(VAR w: W.Writer; field: CSV.Field);
-BEGIN
-  IF W.Append(w, cell, 0, field.count, field.last, out, used) = W.NoSpace THEN
-    Flush;
-    ASSERT(W.Append(w, cell, 0, field.count, field.last, out, used) = W.Ok)
-  END
-END Copy;
-
-PROCEDURE main(): INTEGER;
-VAR scan: CSV.Scanner; w: W.Writer; field: CSV.Field;
-    pos, size, got, status, exit: INTEGER;
-BEGIN
-  ASSERT(CSV.Reset(scan, CSV.Comma, Longest, 1000) & W.Reset(w, CSV.Comma, 1000));
-  used := 0; exit := 0;
+  CSV.Open(r, ",", CSV.Ragged);
+  DEFER CSV.Close(r);
+  W.Init(w, ",", CSV.CrLf, CSV.Ragged);
+  out := NIL;
+  DEFER FREE(out);
+  ASSERT(Regions.Open(rows, 1000000));
+  DEFER Regions.Close(rows);
   REPEAT
-    got := C.ReadSome(chunk, 0, LEN(chunk), size);
-    IF got = IO.Ok THEN
-      pos := 0;
-      status := CSV.Next(scan, chunk, pos, size, cell, field);
-      WHILE status = CSV.Ready DO
-        Copy(w, field);
-        status := CSV.Next(scan, chunk, pos, size, cell, field)
-      END
-    ELSE
-      ASSERT(got = IO.End);
-      status := CSV.Finish(scan, field);
-      IF status = CSV.Ready THEN Copy(w, field); status := CSV.Finish(scan, field) END
-    END
-  UNTIL status # CSV.NeedInput;
-  Flush;
-  IF status # CSV.End THEN
-    ASSERT(C.ErrorLine("stopped at byte " + Text.FromInt(CSV.ErrorAt(scan))) = IO.Ok);
-    exit := 1
-  END;
+    got := C.ReadSome(chunk, 0, LEN(chunk), n);
+    IF got = IO.Ok THEN ASSERT(CSV.Feed(r, WINDOW(chunk, 0, n))) ELSE CSV.End(r) END;
+    used := 0;
+    status := CSV.Next(r, rows, rec, e);
+    WHILE status = CSV.Ready DO
+      ASSERT(W.Rewrite(w, rec, out, used, e) = W.Ok);
+      status := CSV.Next(r, rows, rec, e)
+    END;
+    part.start := 0; part.count := used;
+    IF used > 0 THEN ASSERT(C.WriteAllRange(C.Stdout, out.data, part, sent) = IO.Ok) END;
+    Regions.Reset(rows)
+  UNTIL status # CSV.More;
+  exit := 0;
+  IF status = CSV.Failed THEN
+    ASSERT(C.ErrorLine(CSV.Describe(e)) = IO.Ok); exit := 1
+  END
   RETURN exit
 END main;
 END Main.

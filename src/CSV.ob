@@ -1,201 +1,804 @@
 (* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
 (* SPDX-License-Identifier: MIT *)
-(** Read CSV of any size in pieces, one field at a time, without allocating. *)
+
+(** Reading CSV, RFC 4180's way, with LF accepted beside CRLF.
+
+    A text is read in pieces that may end anywhere: inside a quoted field,
+    between the two quotes of "", between a CR and its LF, inside a
+    multi-byte character. Each record comes back whole, in a region of
+    yours, as a list of fields whose values are STRINGs. Every failure
+    names its place: byte offset, line, column, record and field.
+
+      CSV.Open(r, ",", CSV.Rectangular);
+      DEFER CSV.Close(r);
+      ok := CSV.Feed(r, WINDOW(buf, 0, n));        (* a piece, ending anywhere *)
+      WHILE CSV.Next(r, rows, rec, e) = CSV.Ready DO
+        name := CSV.Field(rec, 0); ...
+      END;
+      CSV.End(r);                                  (* no more input *)
+
+    Or a whole text at once:
+
+      status := CSV.ReadAll(text, ",", CSV.Rectangular, rows, records, e);
+
+    The rules. A record ends at CRLF or LF outside quotes, the two mixed as
+    the text has them. A final line end starts no record, an empty line is
+    a record of one empty field, and empty input is no records. A field
+    that starts with a quote runs to the next quote that isn't doubled and
+    may hold anything; a field that doesn't may not hold a quote. A CR
+    outside quotes must be followed by LF. A leading U+FEFF is data. The
+    text must be UTF-8.
+
+    Memory. The reader keeps the bytes fed and not yet read, and one
+    INTEGER per field end found in them. Read bytes are moved out once they
+    are at least as many as the unread ones, so each buffer is at most about
+    twice what is unread. A record and its cells are records in the region
+    you pass to Next; their values are STRINGs, released when the region is
+    reset or closed.
+
+    Cost. Feed looks at each byte once, skipping runs of plain bytes, and
+    notes where each field ends. Next reads those notes, not the bytes, and
+    makes each value from its field's bytes. *)
 MODULE CSV;
+IMPORT Regions, Storage, Bytes, Text, U := Text.UTF8;
 
 CONST
-  Ready* = 0; NeedInput* = 1; End* = 2;
-  InvalidRange* = 3; InvalidState* = 4; ShortBuffer* = 5;
-  BadQuote* = 6; BadEnding* = 7; Unterminated* = 8;
-  TooLong* = 9; TooManyColumns* = 10;
-  Comma* = 44; Tab* = 9;
-  Initial = 0; Plain = 1; Quoted = 2; AfterQuote = 3; AfterCR = 4;
+  (** Shapes: whether every record must have the first one's field count. *)
+  Rectangular* = 0; Ragged* = 1;
+
+  (** How a record ended, and what the writer ends records with. *)
+  NoLineEnd* = 0; CrLf* = 1; Lf* = 2;
+
+  (** Results of Next and ReadAll. *)
+  Ready* = 0;     (** a record is in rec *)
+  More* = 1;      (** no record's end is certain yet: feed more *)
+  Done* = 2;      (** after End, the input is used up *)
+  Failed* = 3;    (** e says why and where *)
+  NoRoom* = 4;    (** memory was refused; nothing moved, so call again with room *)
+
+  (** Error kinds. *)
+  UnclosedQuote* = 1;       (** the input ended inside a quoted field: at its opening quote *)
+  QuoteInField* = 2;        (** a quote inside a field that didn't start with one: at it *)
+  TextAfterQuote* = 3;      (** after a closing quote, not a separator or line end: at it *)
+  BareCarriageReturn* = 4;  (** a CR outside quotes not followed by LF: at the CR *)
+  NotUtf8* = 5;             (** at the first byte of the first wrong UTF-8 sequence *)
+  FieldCount* = 6;          (** Rectangular, and another count than the first record's *)
+  NoFields* = 7;            (** the writer was given a record of no fields *)
+
+  (* Units of the grammar. A byte from 80H is plain, like UnitOther, and
+     marks its field for the UTF-8 check. *)
+  UnitQuote = 0; UnitSeparator = 1; UnitCr = 2; UnitLf = 3; UnitOther = 4; UnitHigh = 5;
+
+  (* Scanner states. *)
+  AtRecord = 0;     (* nothing of the record yet *)
+  AtField = 1;      (* just after a separator *)
+  Unquoted = 2;     (* inside a field that didn't start with a quote *)
+  Quoted = 3;       (* inside a quoted field *)
+  QuoteSeen = 4;    (* inside a quoted field, just after a quote *)
+  CrSeen = 5;       (* just after a CR outside quotes *)
+
+  (* A note: where a field ends, how, and what is in it, as
+     place * Kinds + kind * Marks + marks. place is the offset from the
+     start of the input of the byte that ends the field: its separator, the
+     LF of its line end, or where the grammar breaks. *)
+  Kinds = 64; Marks = 16;
+  BySeparator = 0; ByLf = 1; ByCrLf = 2; ByBreak = 3;
+  QuotedMark = 1;    (* the field started with a quote *)
+  DoubledMark = 2;   (* it holds a doubled quote *)
+  HighMark = 4;      (* it holds a byte from 80H *)
+  LineMark = 8;      (* it holds an LF *)
 
 TYPE
-  (** One file being read. Reset starts it. Copying it copies the place in the file. *)
-  Scanner* = RECORD
-    active, done, quoted: BOOLEAN;
-    separator: BYTE;
-    capacity, columns, mode, used, offset, first, rows, prior: INTEGER;
-    mark: INTEGER;   (* bytes so far of a byte order mark that is not yet whole *)
-    failure, at: INTEGER
-  END;
-  (** Where a field was. row and column count from 1. start is the position in
-      the file of its first byte, from 0, an opening quote included. count is
-      its length in scratch. last: it ends its row. quoted: it was in quotes. *)
-  Field* = RECORD
-    row*, column*, start*, count*: INTEGER;
-    last*, quoted*: BOOLEAN
+  (** Where a byte is: its offset from the start of the input, its line
+      (1 + the LFs before it, inside quoted fields too) and its column
+      (1 + the characters since the last LF). *)
+  Location* = RECORD offset*, line*, column*: INTEGER END;
+
+  (** Why a text wasn't read or a record wasn't written. A reading error
+      has its place in at, record (from 1) and field (from 1). FieldCount
+      has expected and found, and at.line = 0 when it comes from the
+      writer, which reads no text. *)
+  Error* = RECORD
+    kind*: INTEGER;
+    at*: Location;
+    record*, field*, expected*, found*: INTEGER
   END;
 
-(** Start a new file. A byte order mark at its start is stepped over. separator
-    is any byte but a quote, CR or LF. maxBytes is the longest field to accept,
-    and maxColumns the widest row. Returns FALSE, and leaves s as it was, for
-    arguments it cannot use. *)
-PROCEDURE Reset*(VAR s: Scanner; separator: BYTE; maxBytes, maxColumns: INTEGER): BOOLEAN;
+  (** One field of a read record: its value, exactly as the text holds
+      it, without a quoted field's quotes and with a doubled quote as one. *)
+  Cell* = POINTER TO CellDesc;
+  CellDesc* = RECORD
+    value*: STRING;
+    next*: Cell;
+    quoted: BOOLEAN
+  END;
+
+  (** One read record: its number in its input (from 1, counting records
+      that failed), where it starts, how it ended (NoLineEnd for a last
+      record that ended with the input), its fields (one at least) and,
+      from ReadAll, the next record. *)
+  Record* = POINTER TO RecordDesc;
+  RecordDesc* = RECORD
+    number*: INTEGER;
+    at*: Location;
+    lineEnd*: INTEGER;
+    count*: INTEGER;
+    first*: Cell;
+    next*: Record;
+    separator: INTEGER
+  END;
+
+  (* Where the scan is: its state, where the current field starts and
+     what it holds so far, and after a break, its kind. *)
+  Scan = RECORD
+    state, start, marks, problem: INTEGER
+  END;
+
+  (** A reader of one input. Open it before use and Close it after. *)
+  Reader* = RECORD
+    separator, shape, expected: INTEGER;   (* expected < 0: not set yet *)
+    units: ARRAY 256 OF INTEGER;           (* each byte's unit *)
+    pending: Storage.ByteBuffer;           (* bytes fed and kept *)
+    size, head, shift: INTEGER;            (* kept, read, moved out so far *)
+    notes: Storage.IntegerBuffer;          (* a note for each field end *)
+    count, taken, ends: INTEGER;           (* notes kept, read, and of them record ends *)
+    content: Storage.ByteBuffer;           (* a field with doubled quotes, made single *)
+    scan: Scan;
+    origin: Location;                      (* where the record at head starts *)
+    number: INTEGER;
+    ended, broken, stopped: BOOLEAN;
+    fault: Error
+  END;
+
+(* --- Feeding: one look at each byte ------------------------------------- *)
+
+(** The separator as a byte. A separator that isn't one ASCII character,
+    or is a quote, CR or LF, is a programming error and traps. *)
+PROCEDURE SeparatorOf*(separator: CHAR): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  code := ORD(separator);
+  ASSERT((code < 80H) & (code # 22H) & (code # 0DH) & (code # 0AH))
+  RETURN code
+END SeparatorOf;
+
+PROCEDURE Note(place, kind, marks: INTEGER): INTEGER;
+  RETURN place * Kinds + kind * Marks + marks
+END Note;
+
+PROCEDURE PlaceOf(note: INTEGER): INTEGER;
+  RETURN note DIV Kinds
+END PlaceOf;
+
+PROCEDURE KindOf(note: INTEGER): INTEGER;
+  RETURN note MOD Kinds DIV Marks
+END KindOf;
+
+PROCEDURE Has(note, mark: INTEGER): BOOLEAN;
+  RETURN ODD(note MOD Marks DIV mark)
+END Has;
+
+(* Runs the grammar over bytes, which start at offset base of the input,
+   writing a note for each field end into notes from used on. Stops after a
+   break, or before a byte whose note would not fit. The bytes looked at. *)
+PROCEDURE Look(VAR s: Scan; VAR units: ARRAY OF INTEGER; VAR bytes: ARRAY OF BYTE; base: INTEGER;
+               VAR notes: ARRAY OF INTEGER; VAR used, ends: INTEGER): INTEGER;
+VAR i, n, u: INTEGER; going, ending: BOOLEAN;
+
+  (* Ends the field at byte i: by a separator, a line end or a break. *)
+  PROCEDURE Close(how: INTEGER);
+  BEGIN
+    notes[used] := Note(base + i, how, s.marks); INC(used);
+    IF how # BySeparator THEN INC(ends) END;
+    s.marks := 0
+  END Close;
+
+BEGIN
+  i := 0; n := LEN(bytes); going := TRUE;
+  WHILE going & (i < n) DO
+    (* Plain bytes need no note: skip them where the state allows. *)
+    IF s.state = Unquoted THEN
+      WHILE (i < n) & (units[bytes[i]] = UnitOther) DO INC(i) END
+    ELSIF s.state = Quoted THEN
+      WHILE (i < n) & (units[bytes[i]] = UnitOther) DO INC(i) END
+    END;
+    IF i < n THEN
+      u := units[bytes[i]];
+      (* Whether this byte ends a field, so needs room for a note. *)
+      CASE s.state OF
+        AtRecord, AtField, Unquoted: ending := (u = UnitSeparator) OR (u = UnitLf) OR (u = UnitQuote) & (s.state = Unquoted)
+      | Quoted: ending := FALSE
+      | QuoteSeen: ending := (u # UnitQuote) & (u # UnitCr)
+      | CrSeen: ending := TRUE
+      END;
+      IF ending & (used = LEN(notes)) THEN going := FALSE
+      ELSE
+        CASE s.state OF
+          AtRecord, AtField:
+            s.start := base + i;
+            CASE u OF
+              UnitQuote: s.state := Quoted; s.marks := QuotedMark
+            | UnitSeparator: Close(BySeparator); s.state := AtField
+            | UnitCr: s.state := CrSeen
+            | UnitLf: Close(ByLf); s.state := AtRecord
+            | UnitOther: s.state := Unquoted
+            | UnitHigh: s.state := Unquoted; s.marks := HighMark
+            END
+        | Unquoted:
+            CASE u OF
+              UnitQuote: s.problem := QuoteInField; Close(ByBreak); going := FALSE
+            | UnitSeparator: Close(BySeparator); s.state := AtField
+            | UnitCr: s.state := CrSeen
+            | UnitLf: Close(ByLf); s.state := AtRecord
+            | UnitHigh: IF ~Has(s.marks, HighMark) THEN s.marks := s.marks + HighMark END
+            END
+        | Quoted:
+            CASE u OF
+              UnitQuote: s.state := QuoteSeen
+            | UnitLf: IF ~Has(s.marks, LineMark) THEN s.marks := s.marks + LineMark END
+            | UnitHigh: IF ~Has(s.marks, HighMark) THEN s.marks := s.marks + HighMark END
+            | UnitSeparator, UnitCr:
+            END
+        | QuoteSeen:
+            CASE u OF
+              UnitQuote: s.state := Quoted; IF ~Has(s.marks, DoubledMark) THEN s.marks := s.marks + DoubledMark END
+            | UnitSeparator: Close(BySeparator); s.state := AtField
+            | UnitCr: s.state := CrSeen
+            | UnitLf: Close(ByLf); s.state := AtRecord
+            | UnitOther, UnitHigh: s.problem := TextAfterQuote; Close(ByBreak); going := FALSE
+            END
+        | CrSeen:
+            IF u = UnitLf THEN Close(ByCrLf); s.state := AtRecord
+            ELSE s.problem := BareCarriageReturn; DEC(i); Close(ByBreak); INC(i); going := FALSE
+            END
+        END;
+        INC(i)
+      END
+    END
+  END
+  RETURN i
+END Look;
+
+(* --- Buffers ------------------------------------------------------------- *)
+
+PROCEDURE CopyBytes(src: ARRAY OF BYTE; VAR dst: ARRAY OF BYTE);
+BEGIN
+  dst := src
+END CopyBytes;
+
+PROCEDURE CopyIntegers(src: ARRAY OF INTEGER; VAR dst: ARRAY OF INTEGER);
+BEGIN
+  dst := src
+END CopyIntegers;
+
+PROCEDURE PutBytes(src: BYTES; VAR dst: ARRAY OF BYTE);
+BEGIN
+  dst := src
+END PutBytes;
+
+(* Moves a[from, from + count) to the start of a. *)
+PROCEDURE ShiftBytes(VAR a: ARRAY OF BYTE; from, count: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  FOR i := 0 TO count - 1 DO a[i] := a[from + i] END
+END ShiftBytes;
+
+PROCEDURE ShiftIntegers(VAR a: ARRAY OF INTEGER; from, count: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  FOR i := 0 TO count - 1 DO a[i] := a[from + i] END
+END ShiftIntegers;
+
+(* Makes b hold at least need bytes, keeping its first used ones. Grows to
+   twice what it held when that is more, so filling it costs O(1) a byte.
+   FALSE, with b unchanged, when the room is refused. *)
+PROCEDURE ReserveBytes(VAR b: Storage.ByteBuffer; used, need: INTEGER): BOOLEAN;
+VAR fresh: Storage.ByteBuffer; size: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := TRUE;
+  IF (need > 0) & ((b = NIL) OR (LEN(b.data) < need)) THEN
+    size := need;
+    IF (b # NIL) & (2 * LEN(b.data) > size) THEN size := 2 * LEN(b.data) END;
+    fresh := Storage.NewBytes(size);
+    ok := fresh # NIL;
+    IF ok THEN
+      IF used > 0 THEN CopyBytes(WINDOW(b.data, 0, used), WINDOW(fresh.data, 0, used)) END;
+      FREE(b); b := fresh
+    END
+  END
+  RETURN ok
+END ReserveBytes;
+
+PROCEDURE ReserveIntegers(VAR b: Storage.IntegerBuffer; used, need: INTEGER): BOOLEAN;
+VAR fresh: Storage.IntegerBuffer; size: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := TRUE;
+  IF (need > 0) & ((b = NIL) OR (LEN(b.data) < need)) THEN
+    size := need;
+    IF (b # NIL) & (2 * LEN(b.data) > size) THEN size := 2 * LEN(b.data) END;
+    fresh := Storage.NewIntegers(size);
+    ok := fresh # NIL;
+    IF ok THEN
+      IF used > 0 THEN CopyIntegers(WINDOW(b.data, 0, used), WINDOW(fresh.data, 0, used)) END;
+      FREE(b); b := fresh
+    END
+  END
+  RETURN ok
+END ReserveIntegers;
+
+(* --- Locations ------------------------------------------------------------ *)
+
+(* The location of byte offset of a record that starts at origin, at
+   column 1, found over the bytes before it, which are UTF-8. *)
+PROCEDURE Locate(bytes: ARRAY OF BYTE; offset: INTEGER; origin: Location; VAR at: Location);
+VAR i, b: INTEGER;
+BEGIN
+  at := origin;
+  FOR i := 0 TO offset - 1 DO
+    b := bytes[i];
+    IF b = 0AH THEN INC(at.line); at.column := 1
+    ELSIF (b < 80H) OR (b >= 0C0H) THEN INC(at.column)
+    END
+  END;
+  at.offset := origin.offset + offset
+END Locate;
+
+(* Moves at past one character. *)
+PROCEDURE After(VAR at: Location; ch: CHAR);
+BEGIN
+  at.offset := at.offset + U.Width(ORD(ch));
+  IF ch = 0AX THEN INC(at.line); at.column := 1 ELSE INC(at.column) END
+END After;
+
+(* --- One record ------------------------------------------------------------ *)
+
+PROCEDURE Placed(VAR e: Error; kind: INTEGER; at: Location; record, field: INTEGER);
+BEGIN
+  e.kind := kind; e.at := at; e.record := record; e.field := field;
+  e.expected := 0; e.found := 0
+END Placed;
+
+(* The first wrong UTF-8 sequence in bytes, or -1. *)
+PROCEDURE WrongIn(bytes: ARRAY OF BYTE): INTEGER;
+VAR part: Bytes.Range; errorAt: INTEGER;
+BEGIN
+  part.start := 0; part.count := LEN(bytes);
+  IF U.Validate(bytes, part, errorAt) = U.Ok THEN errorAt := -1 END
+  RETURN errorAt
+END WrongIn;
+
+(* The field of a record that byte position is in: 1 + the separators
+   outside quotes before it. *)
+PROCEDURE FieldNumberAt(bytes: ARRAY OF BYTE; position, separator: INTEGER): INTEGER;
+VAR field, i: INTEGER; quoted: BOOLEAN;
+BEGIN
+  field := 1; quoted := FALSE;
+  FOR i := 0 TO position - 1 DO
+    IF bytes[i] = 22H THEN quoted := ~quoted
+    ELSIF (bytes[i] = separator) & ~quoted THEN INC(field)
+    END
+  END
+  RETURN field
+END FieldNumberAt;
+
+(* The LFs in bytes. *)
+PROCEDURE Lines(bytes: ARRAY OF BYTE): INTEGER;
+VAR i, n: INTEGER;
+BEGIN
+  n := 0;
+  FOR i := 0 TO LEN(bytes) - 1 DO IF bytes[i] = 0AH THEN INC(n) END END
+  RETURN n
+END Lines;
+
+(* Copies the content of a quoted field, src, into dst with each doubled
+   quote made one. The bytes written. *)
+PROCEDURE Single(src: ARRAY OF BYTE; VAR dst: ARRAY OF BYTE): INTEGER;
+VAR i, n: INTEGER;
+BEGIN
+  i := 0; n := 0;
+  WHILE i < LEN(src) DO
+    dst[n] := src[i]; INC(n);
+    IF src[i] = 22H THEN INC(i) END;
+    INC(i)
+  END
+  RETURN n
+END Single;
+
+(* Where byte n of Single's result came from in src. *)
+PROCEDURE Doubled(src: ARRAY OF BYTE; n: INTEGER): INTEGER;
+VAR i, k: INTEGER;
+BEGIN
+  i := 0; k := 0;
+  WHILE k < n DO
+    IF src[i] = 22H THEN INC(i) END;
+    INC(i); INC(k)
+  END
+  RETURN i
+END Doubled;
+
+(* The value of a field from its content bytes, or the first wrong UTF-8
+   byte in errorAt. *)
+PROCEDURE Value(bytes: ARRAY OF BYTE; VAR value: STRING; VAR errorAt: INTEGER): BOOLEAN;
+VAR part: Bytes.Range; ok: BOOLEAN;
+BEGIN
+  ok := TRUE; errorAt := -1;
+  IF LEN(bytes) = 0 THEN value := ""
+  ELSE
+    part.start := 0; part.count := LEN(bytes);
+    ok := Text.DecodeField(bytes, part, value, errorAt) = U.Ok
+  END
+  RETURN ok
+END Value;
+
+(* --- The reader --------------------------------------------------------- *)
+
+(** Releases what the reader holds. It may be opened again. *)
+PROCEDURE Close*(VAR r: Reader);
+BEGIN
+  FREE(r.pending); FREE(r.notes); FREE(r.content);
+  r.pending := NIL; r.notes := NIL; r.content := NIL
+END Close;
+
+(** Starts reading a new input, separated by separator (a programming
+    error traps when it isn't one ASCII character, or is a quote, CR or
+    LF), of shape Rectangular or Ragged. Releases what an earlier input
+    held. Allocates nothing until the first Feed. *)
+PROCEDURE Open*(VAR r: Reader; separator: CHAR; shape: INTEGER);
+VAR b: INTEGER;
+BEGIN
+  ASSERT((shape = Rectangular) OR (shape = Ragged));
+  Close(r);
+  r.separator := SeparatorOf(separator); r.shape := shape; r.expected := -1;
+  FOR b := 0 TO 255 DO
+    IF b = 22H THEN r.units[b] := UnitQuote
+    ELSIF b = r.separator THEN r.units[b] := UnitSeparator
+    ELSIF b = 0DH THEN r.units[b] := UnitCr
+    ELSIF b = 0AH THEN r.units[b] := UnitLf
+    ELSIF b >= 80H THEN r.units[b] := UnitHigh
+    ELSE r.units[b] := UnitOther
+    END
+  END;
+  r.size := 0; r.head := 0; r.shift := 0; r.count := 0; r.taken := 0; r.ends := 0;
+  r.scan.state := AtRecord; r.scan.start := 0; r.scan.marks := 0; r.scan.problem := 0;
+  r.origin.offset := 0; r.origin.line := 1; r.origin.column := 1;
+  r.number := 0;
+  r.ended := FALSE; r.broken := FALSE; r.stopped := FALSE
+END Open;
+
+(* Moves out the read bytes once they are at least as many as the unread
+   ones, and the read notes once they are at least as many as the rest,
+   so each byte and each note is moved O(1) times on average. *)
+PROCEDURE Compact(VAR r: Reader);
+VAR n: INTEGER;
+BEGIN
+  n := r.size - r.head;
+  IF (r.head > 0) & (r.head >= n) THEN
+    ShiftBytes(r.pending.data, r.head, n);
+    r.shift := r.shift + r.head; r.size := n; r.head := 0
+  END;
+  n := r.count - r.taken;
+  IF (r.taken > 0) & (r.taken >= n) THEN
+    ShiftIntegers(r.notes.data, r.taken, n);
+    r.count := n; r.taken := 0
+  END
+END Compact;
+
+(* Looks at the n bytes already copied to r.pending.data[r.size, r.size + n),
+   making room for notes as it goes. After a break, nothing more is kept.
+   FALSE, with the reader as it was, when room is refused. *)
+PROCEDURE Keep(VAR r: Reader; n: INTEGER): BOOLEAN;
+VAR saved: Scan; count, ends, done, i: INTEGER; ok: BOOLEAN;
+BEGIN
+  saved := r.scan; count := r.count; ends := r.ends;
+  done := 0; ok := TRUE;
+  WHILE ok & ~r.broken & (done < n) DO
+    IF (r.notes = NIL) OR (r.count = LEN(r.notes.data)) THEN
+      ok := ReserveIntegers(r.notes, r.count, r.count + 1)
+    END;
+    IF ok THEN
+      i := Look(r.scan, r.units, WINDOW(r.pending.data, r.size + done, n - done), r.shift + r.size + done,
+                WINDOW(r.notes.data, 0, LEN(r.notes.data)), r.count, r.ends);
+      done := done + i;
+      r.broken := (r.count > 0) & (KindOf(r.notes.data[r.count - 1]) = ByBreak)
+    END
+  END;
+  IF ok THEN r.size := r.size + done
+  ELSE r.scan := saved; r.count := count; r.ends := ends; r.broken := FALSE
+  END
+  RETURN ok
+END Keep;
+
+(** Takes the next piece of the input. FALSE when room for it is refused:
+    nothing of it was taken, and the reader is as it was. After the input
+    breaks the grammar, a piece is taken and not kept. Feeding after End is
+    a programming error and traps. *)
+PROCEDURE Feed*(VAR r: Reader; piece: ARRAY OF BYTE): BOOLEAN;
 VAR ok: BOOLEAN;
 BEGIN
-  ok := (separator # 34) & (separator # 13) & (separator # 10)
-        & (maxBytes >= 0) & (maxColumns > 0);
-  IF ok THEN
-    s.active := TRUE; s.done := FALSE; s.quoted := FALSE;
-    s.separator := separator; s.capacity := maxBytes; s.columns := maxColumns;
-    s.mode := Initial; s.used := 0; s.offset := 0; s.first := 0;
-    s.rows := 0; s.prior := 0; s.mark := 0; s.failure := 0; s.at := -1
-  END
-RETURN ok
-END Reset;
-
-(** The position in the file of the byte that is wrong: for Unterminated the
-    opening quote, for BadEnding the CR. -1 when nothing in the file stopped
-    the reader. *)
-PROCEDURE ErrorAt*(s: Scanner): INTEGER;
-VAR pos: INTEGER;
-BEGIN
-  pos := -1;
-  IF s.failure # 0 THEN pos := s.at END
-RETURN pos
-END ErrorAt;
-
-PROCEDURE Fail(VAR s: Scanner; status, pos: INTEGER);
-BEGIN s.failure := status; s.at := pos
-END Fail;
-
-PROCEDURE Store(VAR s: Scanner; VAR scratch: ARRAY OF BYTE; b: BYTE);
-BEGIN
-  IF s.used = s.capacity THEN Fail(s, TooLong, s.offset - 1)
-  ELSE scratch[s.used] := b; INC(s.used)
-  END
-END Store;
-
-PROCEDURE Emit(VAR s: Scanner; VAR field: Field; last: BOOLEAN);
-BEGIN
-  field.row := s.rows + 1; field.column := s.prior + 1;
-  field.start := s.first; field.count := s.used; field.last := last;
-  field.quoted := s.quoted; s.quoted := FALSE; s.used := 0; s.mode := Initial; s.first := s.offset;
-  IF last THEN INC(s.rows); s.prior := 0 ELSE INC(s.prior) END
-END Emit;
-
-(* Whether b is byte number k, from 0, of a byte order mark. *)
-PROCEDURE IsMark(k: INTEGER; b: BYTE): BOOLEAN;
-BEGIN
-  RETURN (k = 0) & (b = 239) OR (k = 1) & (b = 187) OR (k = 2) & (b = 191)
-END IsMark;
-
-(* Take b, which carries on a byte order mark at the start of the file. Until the
-   mark is whole it may be data, so as much of it as fits goes to scratch. *)
-PROCEDURE TakeMark(VAR s: Scanner; VAR scratch: ARRAY OF BYTE; b: BYTE);
-BEGIN
-  IF b = 191 THEN (* its last byte *)
-    s.mark := 0; s.used := 0; s.mode := Initial; s.first := s.offset
-  ELSE
-    INC(s.mark); s.mode := Plain;
-    IF s.used < s.capacity THEN scratch[s.used] := b; INC(s.used) END
-  END
-END TakeMark;
-
-(* Part of a mark is data after all, and is it more than a field may hold? *)
-PROCEDURE PartTooLong(s: Scanner): BOOLEAN;
-BEGIN
-  RETURN s.mark > s.capacity
-END PartTooLong;
-
-(* Take the ordinary bytes ahead in one go: inside quotes, all but a quote;
-   outside them, all but a quote, a separator and a row ending. It stops short of
-   every limit and leaves the byte that meets one to Next. *)
-PROCEDURE Run(VAR s: Scanner; src: ARRAY OF BYTE; VAR pos: INTEGER; limit: INTEGER;
-              VAR scratch: ARRAY OF BYTE);
-VAR from, at, to, room: INTEGER; b, separator: BYTE; ordinary: BOOLEAN;
-BEGIN
-  at := pos; from := s.used; to := from; room := limit - at;
-  IF room > s.capacity - from THEN room := s.capacity - from END;
-  room := at + room;
-  IF s.mode = Quoted THEN
-    WHILE (at < room) & (src[at] # 34) DO scratch[to] := src[at]; INC(at); INC(to) END
-  ELSE
-    separator := s.separator; ordinary := TRUE;
-    WHILE ordinary & (at < room) DO
-      b := src[at];
-      ordinary := (b # separator) & (b # 34) & (b # 13) & (b # 10);
-      IF ordinary THEN scratch[to] := b; INC(at); INC(to) END
-    END;
-    IF to > from THEN s.mode := Plain END
-  END;
-  INC(s.offset, at - pos); s.used := to; pos := at
-END Run;
-
-(** Take the next field from src, from pos up to but not including limit, which
-    is a position and not a count. Ready: scratch holds field.count bytes until
-    the next call. NeedInput: every byte was used; call again with the next
-    piece and the same scratch, which may hold the start of a field. End: the
-    file ended at Finish. Anything else is an error. src and scratch must be
-    different arrays, and scratch at least maxBytes long. *)
-PROCEDURE Next*(VAR s: Scanner; src: ARRAY OF BYTE; VAR pos: INTEGER; limit: INTEGER;
-                VAR scratch: ARRAY OF BYTE; VAR field: Field): INTEGER;
-VAR b: BYTE; status: INTEGER;
-BEGIN
-  IF ~s.active THEN status := InvalidState
-  ELSIF s.failure # 0 THEN status := s.failure
-  ELSIF (pos < 0) OR (limit < pos) OR (limit > LEN(src)) THEN status := InvalidRange
-  ELSIF s.done THEN
-    IF pos = limit THEN status := End ELSE status := InvalidState END
-  ELSIF LEN(scratch) < s.capacity THEN status := ShortBuffer
-  ELSE
-    status := NeedInput;
-    WHILE (pos < limit) & (status = NeedInput) DO
-      (* While the file is all mark so far, the next byte may belong to it. *)
-      IF (s.mode < AfterQuote) & (s.mark < s.offset) THEN Run(s, src, pos, limit, scratch) END;
-      IF pos = limit THEN (* all of it was ordinary *)
-      ELSE
-        b := src[pos]; INC(pos); INC(s.offset);
-        IF (s.mark = s.offset - 1) & (b # s.separator) & IsMark(s.mark, b) THEN TakeMark(s, scratch, b)
-        ELSIF (s.mark = s.offset - 1) & PartTooLong(s) THEN Fail(s, TooLong, s.capacity)
-        ELSIF s.mode = Quoted THEN
-          IF b = 34 THEN s.mode := AfterQuote ELSE Store(s, scratch, b) END
-        ELSIF s.mode = AfterCR THEN
-          IF b = 10 THEN Emit(s, field, TRUE); status := Ready
-          ELSE Fail(s, BadEnding, s.offset - 2)
-          END
-        ELSIF b = s.separator THEN
-          IF s.prior = s.columns - 1 THEN Fail(s, TooManyColumns, s.offset - 1)
-          ELSE Emit(s, field, FALSE); status := Ready
-          END
-        ELSIF b = 13 THEN s.mode := AfterCR
-        ELSIF b = 10 THEN Emit(s, field, TRUE); status := Ready
-        ELSIF b = 34 THEN
-          IF s.mode = Initial THEN s.mode := Quoted; s.quoted := TRUE
-          ELSIF s.mode = AfterQuote THEN Store(s, scratch, b); s.mode := Quoted
-          ELSE Fail(s, BadQuote, s.offset - 1)
-          END
-        ELSIF s.mode = AfterQuote THEN Fail(s, BadQuote, s.offset - 1)
-        ELSE s.mode := Plain; Store(s, scratch, b)
-        END
-      END;
-      IF s.failure # 0 THEN status := s.failure END
+  ASSERT(~r.ended);
+  ok := TRUE;
+  IF ~r.broken & (LEN(piece) > 0) THEN
+    Compact(r);
+    ok := ReserveBytes(r.pending, r.size, r.size + LEN(piece));
+    IF ok THEN
+      CopyBytes(piece, WINDOW(r.pending.data, r.size, LEN(piece)));
+      ok := Keep(r, LEN(piece))
     END
   END
-RETURN status
+  RETURN ok
+END Feed;
+
+(* Feed for a managed byte value. *)
+PROCEDURE FeedBytes(VAR r: Reader; text: BYTES): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := TRUE;
+  IF ~r.broken & (LEN(text) > 0) THEN
+    Compact(r);
+    ok := ReserveBytes(r.pending, r.size, r.size + LEN(text));
+    IF ok THEN
+      PutBytes(text, WINDOW(r.pending.data, r.size, LEN(text)));
+      ok := Keep(r, LEN(text))
+    END
+  END
+  RETURN ok
+END FeedBytes;
+
+(** No more input: what follows the last line end, if anything, is the
+    last record. *)
+PROCEDURE End*(VAR r: Reader);
+BEGIN
+  r.ended := TRUE
+END End;
+
+(* Moves past the record at head: size bytes holding lines LFs, and notes
+   notes. *)
+PROCEDURE MoveOn(VAR r: Reader; size, lines, notes: INTEGER; whole: BOOLEAN);
+BEGIN
+  r.head := r.head + size;
+  r.origin.offset := r.origin.offset + size;
+  r.origin.line := r.origin.line + lines; r.origin.column := 1;
+  INC(r.number);
+  r.taken := r.taken + notes;
+  IF whole THEN DEC(r.ends) END
+END MoveOn;
+
+(* The fault of the record at head, whose bytes are record, which breaks
+   at its byte position in its field field. *)
+PROCEDURE Broken(VAR r: Reader; record: ARRAY OF BYTE; position, field, problem: INTEGER; VAR e: Error);
+VAR wrong: INTEGER; at: Location;
+BEGIN
+  wrong := WrongIn(WINDOW(record, 0, position));
+  IF wrong >= 0 THEN
+    Locate(record, wrong, r.origin, at);
+    Placed(e, NotUtf8, at, r.number + 1, FieldNumberAt(record, wrong, r.separator))
+  ELSE
+    Locate(record, position, r.origin, at);
+    Placed(e, problem, at, r.number + 1, field)
+  END
+END Broken;
+
+(* Makes the record at head in rows from its notes: fields of them from
+   r.taken, the last one ending the record by how, with the record's last
+   byte (before any line end) at last. Ready, Failed with NotUtf8 in e, or
+   NoRoom. lines: the LFs inside its fields. *)
+PROCEDURE Build(VAR r: Reader; fields, how, last: INTEGER; rows: Regions.Owner;
+                VAR rec: Record; VAR lines: INTEGER; VAR e: Error): INTEGER;
+VAR status, i, note, start, end, from, count, errorAt, wrong: INTEGER;
+    f, tail: Cell; at: Location;
+BEGIN
+  status := Ready; lines := 0;
+  NEW(rec, rows);
+  IF rec = NIL THEN status := NoRoom
+  ELSE
+    rec.number := r.number + 1; rec.at := r.origin; rec.count := fields;
+    rec.separator := r.separator;
+    CASE how OF ByLf: rec.lineEnd := Lf | ByCrLf: rec.lineEnd := CrLf | BySeparator: rec.lineEnd := NoLineEnd END;
+    start := r.head; i := 0; tail := NIL;
+    WHILE (status = Ready) & (i < fields) DO
+      IF i < fields - 1 THEN note := r.notes.data[r.taken + i]; end := PlaceOf(note) - r.shift
+      ELSIF r.taken + i < r.count THEN note := r.notes.data[r.taken + i]; end := last + 1
+      ELSE note := Note(r.shift + r.size, BySeparator, r.scan.marks); end := last + 1
+      END;
+      NEW(f, rows);
+      IF f = NIL THEN status := NoRoom
+      ELSE
+        f.quoted := Has(note, QuotedMark);
+        IF f.quoted THEN from := start + 1; count := end - start - 2 ELSE from := start; count := end - start END;
+        IF Has(note, LineMark) THEN lines := lines + Lines(WINDOW(r.pending.data, from, count)) END;
+        wrong := -1;
+        IF Has(note, DoubledMark) THEN
+          IF ReserveBytes(r.content, 0, count) THEN
+            count := Single(WINDOW(r.pending.data, from, count), WINDOW(r.content.data, 0, count));
+            IF ~Value(WINDOW(r.content.data, 0, count), f.value, errorAt) THEN
+              wrong := from + Doubled(WINDOW(r.pending.data, from, end - from), errorAt)
+            END
+          ELSE status := NoRoom
+          END
+        ELSIF ~Value(WINDOW(r.pending.data, from, count), f.value, errorAt) THEN
+          wrong := from + errorAt
+        END;
+        IF wrong >= 0 THEN
+          Locate(WINDOW(r.pending.data, r.head, wrong - r.head), wrong - r.head, r.origin, at);
+          Placed(e, NotUtf8, at, r.number + 1, i + 1);
+          status := Failed
+        END;
+        IF tail = NIL THEN rec.first := f ELSE tail.next := f END;
+        tail := f; start := end + 1; INC(i)
+      END
+    END;
+    IF status # Ready THEN rec := NIL END
+  END
+  RETURN status
+END Build;
+
+(** The next record, made in rows.
+
+    Ready: rec is the record. More: no record's end is certain yet, so feed
+    more. Done: after End, the input is used up. NoRoom: rows refused room,
+    or the reader's own room was refused; nothing moved, so the same call
+    can be made again with more room.
+
+    Failed: e is the record's fault, and the reader has moved past it.
+    After FieldCount, or NotUtf8 in a record that ends at a line end, the
+    next call goes on with the next record. After a fault of the grammar,
+    or any fault in a record that ends where the grammar breaks, the input
+    has no reliable place to start again, so every later call fails the
+    same way. *)
+PROCEDURE Next*(VAR r: Reader; rows: Regions.Owner; VAR rec: Record; VAR e: Error): INTEGER;
+VAR status, fields, how, note, end, last, lines, place: INTEGER; going, whole: BOOLEAN;
+BEGIN
+  rec := NIL; going := FALSE; whole := FALSE; how := BySeparator; end := 0; last := 0; place := 0;
+  fields := 0;
+  IF r.stopped THEN e := r.fault; status := Failed
+  ELSIF r.ends > 0 THEN
+    (* A record whose end is noted: its notes up to the first that ends it. *)
+    WHILE KindOf(r.notes.data[r.taken + fields]) = BySeparator DO INC(fields) END;
+    note := r.notes.data[r.taken + fields]; INC(fields);
+    how := KindOf(note); place := PlaceOf(note) - r.shift;
+    end := place + 1; whole := TRUE; going := TRUE;
+    IF how = ByLf THEN last := place - 1 ELSIF how = ByCrLf THEN last := place - 2 END
+  ELSIF ~r.ended THEN status := More
+  ELSIF r.head = r.size THEN status := Done
+  ELSE
+    (* The last record, ended by the input. *)
+    fields := r.count - r.taken + 1; end := r.size; last := r.size - 1; going := TRUE;
+    CASE r.scan.state OF
+      AtField, Unquoted, QuoteSeen: how := BySeparator
+    | Quoted: how := ByBreak; r.scan.problem := UnclosedQuote; place := r.scan.start - r.shift
+    | CrSeen: how := ByBreak; r.scan.problem := BareCarriageReturn; place := r.size - 1
+    END
+  END;
+  IF going THEN
+    IF how = ByBreak THEN
+      Broken(r, WINDOW(r.pending.data, r.head, end - r.head), place - r.head, fields, r.scan.problem, e);
+      status := Failed; r.stopped := TRUE; r.fault := e
+    ELSIF (r.shape = Rectangular) & (r.expected >= 0) & (r.expected # fields) THEN
+      Placed(e, FieldCount, r.origin, r.number + 1, 0);
+      e.expected := r.expected; e.found := fields;
+      status := Failed; lines := Lines(WINDOW(r.pending.data, r.head, end - r.head));
+      MoveOn(r, end - r.head, lines, fields - ORD(~whole), whole)
+    ELSE
+      status := Build(r, fields, how, last, rows, rec, lines, e);
+      IF status = Ready THEN
+        IF r.expected < 0 THEN r.expected := fields END;
+        IF how # BySeparator THEN INC(lines) END;
+        MoveOn(r, end - r.head, lines, fields - ORD(~whole), whole)
+      ELSIF status = Failed THEN
+        lines := Lines(WINDOW(r.pending.data, r.head, end - r.head));
+        MoveOn(r, end - r.head, lines, fields - ORD(~whole), whole)
+      END
+    END
+  END
+  RETURN status
 END Next;
 
-(** Say that the file has ended. Ready: field is its last field; call again.
-    End: there is no more. Anything else is an error, such as Unterminated for
-    a quote that was never closed. *)
-PROCEDURE Finish*(VAR s: Scanner; VAR field: Field): INTEGER;
-VAR status: INTEGER;
+(** Reads a whole text: every record, in rows, as a list from records
+    through each next. Done, Failed with the first fault in the order Next
+    meets them (a FieldCount fails the read here), or NoRoom. On anything
+    but Done, records is NIL. *)
+PROCEDURE ReadAll*(text: BYTES; separator: CHAR; shape: INTEGER; rows: Regions.Owner;
+                   VAR records: Record; VAR e: Error): INTEGER;
+VAR r: Reader; status: INTEGER; rec, last: Record;
 BEGIN
-  IF ~s.active THEN status := InvalidState
-  ELSIF s.failure # 0 THEN status := s.failure
-  ELSIF s.done THEN status := End
-  ELSIF (s.mark = s.offset) & PartTooLong(s) THEN Fail(s, TooLong, s.capacity); status := s.failure
-  ELSIF s.mode = Quoted THEN Fail(s, Unterminated, s.first); status := s.failure
-  ELSIF s.mode = AfterCR THEN Fail(s, BadEnding, s.offset - 1); status := s.failure
-  ELSE
-    s.done := TRUE;
-    IF (s.prior > 0) OR (s.offset > s.first) THEN
-      Emit(s, field, TRUE); status := Ready
-    ELSE status := End
-    END
+  records := NIL; last := NIL;
+  Open(r, separator, shape);
+  DEFER Close(r);
+  IF FeedBytes(r, text) THEN
+    End(r);
+    status := Next(r, rows, rec, e);
+    WHILE status = Ready DO
+      IF last = NIL THEN records := rec ELSE last.next := rec END;
+      last := rec;
+      status := Next(r, rows, rec, e)
+    END;
+    IF status # Done THEN records := NIL END
+  ELSE status := NoRoom
   END
-RETURN status
-END Finish;
+  RETURN status
+END ReadAll;
+
+(* --- Records ------------------------------------------------------------- *)
+
+(* Field index (from 0); a programming error traps when there is none. *)
+PROCEDURE Nth(rec: Record; index: INTEGER): Cell;
+VAR f: Cell; i: INTEGER;
+BEGIN
+  ASSERT((index >= 0) & (index < rec.count));
+  f := rec.first;
+  FOR i := 1 TO index DO f := f.next END
+  RETURN f
+END Nth;
+
+(** Field index's value (from 0). Walks the fields from the first: to read
+    every field of a wide record, follow rec.first through next instead. *)
+PROCEDURE Field*(rec: Record; index: INTEGER): STRING;
+VAR f: Cell;
+BEGIN
+  f := Nth(rec, index)
+  RETURN f.value
+END Field;
+
+(** Whether field index's value is exactly s. *)
+PROCEDURE Matches*(rec: Record; index: INTEGER; s: STRING): BOOLEAN;
+VAR f: Cell;
+BEGIN
+  f := Nth(rec, index)
+  RETURN f.value = s
+END Matches;
+
+(** Where field index starts in the input: its opening quote if it was
+    quoted, and for an empty field where it would start. Found by walking
+    the record from its start as it was written: O(the record). *)
+PROCEDURE FieldAt*(rec: Record; index: INTEGER; VAR at: Location);
+VAR f: Cell; i, j: INTEGER; ch: CHAR;
+BEGIN
+  ASSERT((index >= 0) & (index < rec.count));
+  at := rec.at; f := rec.first;
+  FOR i := 1 TO index DO
+    IF f.quoted THEN After(at, 22X) END;
+    FOR j := 0 TO LEN(f.value) - 1 DO
+      ch := f.value[j]; After(at, ch);
+      IF f.quoted & (ch = 22X) THEN After(at, ch) END
+    END;
+    IF f.quoted THEN After(at, 22X) END;
+    After(at, CHR(rec.separator));
+    f := f.next
+  END
+END FieldAt;
+
+(* --- Messages ------------------------------------------------------------ *)
+
+PROCEDURE Where(at: Location): STRING;
+  RETURN "line " + Text.FromInt(at.line) + ", column " + Text.FromInt(at.column)
+END Where;
+
+(** "unclosed quote at line 3, column 3 (record 2, field 2)", "wrong field
+    count at line 2, column 1 (record 2: 1 found, 2 expected)", or "a
+    record needs one field at least". *)
+PROCEDURE Describe*(e: Error): STRING;
+VAR what, s: STRING;
+BEGIN
+  CASE e.kind OF
+    UnclosedQuote: what := "unclosed quote"
+  | QuoteInField: what := "quote inside an unquoted field"
+  | TextAfterQuote: what := "text after a closing quote"
+  | BareCarriageReturn: what := "carriage return without line feed"
+  | NotUtf8: what := "bytes that are not UTF-8"
+  | FieldCount: what := "wrong field count"
+  | NoFields: what := "a record needs one field at least"
+  END;
+  IF e.kind = NoFields THEN s := what
+  ELSIF e.kind = FieldCount THEN
+    s := what;
+    IF e.at.line > 0 THEN s := s + " at " + Where(e.at) END;
+    s := s + " (record " + Text.FromInt(e.record) + ": " + Text.FromInt(e.found)
+      + " found, " + Text.FromInt(e.expected) + " expected)"
+  ELSE
+    s := what + " at " + Where(e.at) + " (record " + Text.FromInt(e.record)
+      + ", field " + Text.FromInt(e.field) + ")"
+  END
+  RETURN s
+END Describe;
+
 END CSV.

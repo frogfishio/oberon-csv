@@ -1,20 +1,23 @@
 # CSV for Oberon
 
-Read and write CSV files of any size in memory that does not grow with the file:
-about a hundred bytes, and a buffer of yours that holds the longest field. The
-reader takes the file in whatever pieces it arrives, and hands back one field at
-a time. The writer adds one whole field or changes nothing, so a full buffer is
-emptied and tried again without losing or repeating a byte.
+Read and write CSV as records of text. The reader takes a file in whatever
+pieces it arrives and hands back one whole record at a time: its fields as
+strings, where it started, and how it ended. It says exactly what is wrong
+with bad input and where: line, column, record and field. The writer turns
+records into UTF-8 bytes, ready for a file or a socket, quoting only what
+must be quoted, and adds a whole record or nothing.
 
-It follows [RFC 4180](https://www.rfc-editor.org/rfc/rfc4180), also accepts plain LF
-row endings, and works with any one-byte separator, such as a tab. It deals in
-bytes: it does not guess types, treat the first row as a header, or
-check that text is UTF-8. It allocates no memory and needs no other package.
+It follows [RFC 4180](https://www.rfc-editor.org/rfc/rfc4180), also accepts
+plain LF line ends, and takes any one-byte separator, such as a tab or a
+semicolon. Every field must be UTF-8. It does not guess types or treat the
+first record as a header: that belongs in a layer on top.
 
 ## Getting started
 
-You need Linux on x86-64. [Oberon](https://oberonlang.org) comes through the
-Gritpack package manager, which shows you its licence and asks you to accept it.
+You need Oberon 1.3, which brings the regions and windows this library is
+built on. The commands below use a Unix shell. [Oberon](https://oberonlang.org) comes
+through the Gritpack package manager, which shows you its licence and asks
+you to accept it.
 
 ```sh
 curl -fsSL https://get.gritpack.org/install/gritpack | sh
@@ -22,292 +25,225 @@ export PATH="$HOME/.frogfish/gritpack/bin:$PATH"
 gritpack install oberon
 oberon new table
 cd table
-gritpack add @oberon/csv '=0.1.0'
+gritpack add @oberon/csv '=0.2.0'
 gritpack add @oberon/stdlib '=1.0.0'
 ```
 
-Put this in `src/main.ob`. CSV itself does not need the standard library; the
-example uses it for text and printing.
+Put this in `src/main.ob`:
 
 ```oberon
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
 MODULE Main;
-(* Write a small table as CSV, then read it back field by field. *)
-IMPORT CSV, W := CSV.Writer, IO, C := IO.Console, Text, Bytes;
+(* Write a small table as CSV, then read it back and print each record. *)
+IMPORT CSV, W := CSV.Writer, Regions, Storage, Bytes, Text, IO, C := IO.Console;
 
-VAR file: ARRAY 256 OF BYTE;   (* the CSV text *)
-    size: INTEGER;             (* how much of it is used *)
+PROCEDURE main*(): INTEGER;
+VAR w: W.Writer; out: Storage.ByteBuffer; used, sent: INTEGER; e: CSV.Error;
+    row: ARRAY 2 OF STRING; part: Bytes.Range;
+    rows: Regions.Owner; records, rec: CSV.Record; status: INTEGER;
 
-PROCEDURE Add(VAR w: W.Writer; value: STRING; last: BOOLEAN);
-VAR bytes: BYTES; cell: ARRAY 64 OF BYTE; i: INTEGER;
+  PROCEDURE Add(name, quote: STRING);
+  BEGIN
+    row[0] := name; row[1] := quote;
+    ASSERT(W.Record(w, row, out, used, e) = W.Ok)
+  END Add;
+
 BEGIN
-  bytes := Text.Encode(value);
-  FOR i := 0 TO LEN(bytes) - 1 DO cell[i] := bytes[i] END;
-  ASSERT(W.Append(w, cell, 0, LEN(bytes), last, file, size) = W.Ok)
-END Add;
+  W.Init(w, ",", CSV.CrLf, CSV.Rectangular);
+  out := NIL; used := 0;
+  DEFER FREE(out);
+  Add("name", "quote");
+  Add("Ada", "It can do \"anything\"");
+  Add("Hopper, Grace", "Ask forgiveness");
+  part.start := 0; part.count := used;
+  ASSERT(C.WriteAllRange(C.Stdout, out.data, part, sent) = IO.Ok);
 
-PROCEDURE Write;
-VAR w: W.Writer;
-BEGIN
-  ASSERT(W.Reset(w, CSV.Comma, 2)); size := 0;
-  Add(w, "name", FALSE);          Add(w, "quote", TRUE);
-  Add(w, "Ada", FALSE);           Add(w, "It can do \"anything\"", TRUE);
-  Add(w, "Hopper, Grace", FALSE); Add(w, "Ask forgiveness", TRUE);
-  ASSERT(W.Finish(w) = W.Ok)
-END Write;
-
-PROCEDURE Read;
-VAR scan: CSV.Scanner; field: CSV.Field; cell: ARRAY 64 OF BYTE;
-    pos, status, at: INTEGER; used: Bytes.Range; value: STRING;
-BEGIN
-  ASSERT(CSV.Reset(scan, CSV.Comma, LEN(cell), 2)); pos := 0;
-  status := CSV.Next(scan, file, pos, size, cell, field);
-  WHILE status = CSV.Ready DO
-    ASSERT(Bytes.Prefix(cell, field.count, used) & (Text.DecodeField(cell, used, value, at) = 0));
-    ASSERT(C.PrintLine(Text.FromInt(field.row) + "." + Text.FromInt(field.column) + " " + value) = IO.Ok);
-    status := CSV.Next(scan, file, pos, size, cell, field)
-  END;
-  ASSERT(CSV.Finish(scan, field) = CSV.End)
-END Read;
-
-PROCEDURE main(): INTEGER;
-BEGIN
-  Write; Read;
+  ASSERT(Regions.Open(rows, 65536));
+  DEFER Regions.Close(rows);
+  status := CSV.ReadAll(BYTES(WINDOW(out.data, 0, used)), ",", CSV.Rectangular, rows, records, e);
+  IF status = CSV.Done THEN
+    rec := records;
+    WHILE rec # NIL DO
+      ASSERT(C.PrintLine(Text.FromInt(rec.number) + ": " + CSV.Field(rec, 0)
+        + " | " + CSV.Field(rec, 1)) = IO.Ok);
+      rec := rec.next
+    END
+  ELSE
+    ASSERT(C.ErrorLine(CSV.Describe(e)) = IO.Ok)
+  END
   RETURN 0
 END main;
 END Main.
 ```
 
-`oberon run` prints each field after its row and column:
+Run it with `oberon run`. It prints:
 
 ```text
-1.1 name
-1.2 quote
-2.1 Ada
-2.2 It can do "anything"
-3.1 Hopper, Grace
-3.2 Ask forgiveness
+name,quote
+Ada,"It can do ""anything"""
+"Hopper, Grace",Ask forgiveness
+1: name | quote
+2: Ada | It can do "anything"
+3: Hopper, Grace | Ask forgiveness
 ```
+
+Records live in a region of yours (`rows`). You decide how much memory it
+may hold, and `Regions.Reset` gives it all back at once, so a program that
+reads a large file resets after each batch and stays small. The written
+bytes go into a buffer of yours (`out`), which the writer makes larger when
+a record needs it; `used` says how many bytes it holds.
 
 ## Reading a file piece by piece
 
-This program reads CSV of any size from standard input and writes it to standard
-output. Give the writer `CSV.Tab` to turn commas into tabs.
+`ReadAll` suits text already in memory. For a file, a socket or standard
+input, open a `CSV.Reader`, `Feed` it each piece, and call `Next` until it
+says it needs more. This program copies CSV from standard input to standard
+output, rewritten the way RFC 4180 writes it, and names the first problem
+on standard error:
 
 ```oberon
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
 MODULE Main;
-(* Copy CSV from standard input to standard output, one piece at a time. *)
-IMPORT CSV, W := CSV.Writer, IO, C := IO.Console, Bytes, Text;
+(* Copy CSV from standard input to standard output, record by record, the
+   way RFC 4180 writes it: quoted only where needed, each record ended with
+   CR LF. On bad input, say what and where on standard error and exit 1. *)
+IMPORT CSV, W := CSV.Writer, Regions, Storage, Bytes, IO, C := IO.Console;
 
-CONST Longest = 65536;                      (* the longest field we accept *)
-VAR chunk: ARRAY 4096 OF BYTE;              (* a piece of the input *)
-    cell: ARRAY Longest OF BYTE;            (* the field being read *)
-    out: ARRAY 2 * Longest + 5 OF BYTE;     (* output not yet written *)
-    used: INTEGER;                          (* how much of it there is *)
+VAR chunk: ARRAY 4096 OF BYTE;
 
-PROCEDURE Flush;
-VAR part: Bytes.Range; sent: INTEGER;
+PROCEDURE main*(): INTEGER;
+VAR r: CSV.Reader; w: W.Writer; out: Storage.ByteBuffer; rows: Regions.Owner;
+    rec: CSV.Record; e: CSV.Error; part: Bytes.Range;
+    got, n, used, sent, status, exit: INTEGER;
 BEGIN
-  ASSERT(Bytes.Prefix(out, used, part));
-  ASSERT(C.WriteAllRange(C.Stdout, out, part, sent) = IO.Ok);
-  used := 0
-END Flush;
-
-PROCEDURE Copy(VAR w: W.Writer; field: CSV.Field);
-BEGIN
-  IF W.Append(w, cell, 0, field.count, field.last, out, used) = W.NoSpace THEN
-    Flush;
-    ASSERT(W.Append(w, cell, 0, field.count, field.last, out, used) = W.Ok)
-  END
-END Copy;
-
-PROCEDURE main(): INTEGER;
-VAR scan: CSV.Scanner; w: W.Writer; field: CSV.Field;
-    pos, size, got, status, exit: INTEGER;
-BEGIN
-  ASSERT(CSV.Reset(scan, CSV.Comma, Longest, 1000) & W.Reset(w, CSV.Comma, 1000));
-  used := 0; exit := 0;
+  CSV.Open(r, ",", CSV.Ragged);
+  DEFER CSV.Close(r);
+  W.Init(w, ",", CSV.CrLf, CSV.Ragged);
+  out := NIL;
+  DEFER FREE(out);
+  ASSERT(Regions.Open(rows, 1000000));
+  DEFER Regions.Close(rows);
   REPEAT
-    got := C.ReadSome(chunk, 0, LEN(chunk), size);
-    IF got = IO.Ok THEN
-      pos := 0;
-      status := CSV.Next(scan, chunk, pos, size, cell, field);
-      WHILE status = CSV.Ready DO
-        Copy(w, field);
-        status := CSV.Next(scan, chunk, pos, size, cell, field)
-      END
-    ELSE
-      ASSERT(got = IO.End);
-      status := CSV.Finish(scan, field);
-      IF status = CSV.Ready THEN Copy(w, field); status := CSV.Finish(scan, field) END
-    END
-  UNTIL status # CSV.NeedInput;
-  Flush;
-  IF status # CSV.End THEN
-    ASSERT(C.ErrorLine("stopped at byte " + Text.FromInt(CSV.ErrorAt(scan))) = IO.Ok);
-    exit := 1
-  END;
+    got := C.ReadSome(chunk, 0, LEN(chunk), n);
+    IF got = IO.Ok THEN ASSERT(CSV.Feed(r, WINDOW(chunk, 0, n))) ELSE CSV.End(r) END;
+    used := 0;
+    status := CSV.Next(r, rows, rec, e);
+    WHILE status = CSV.Ready DO
+      ASSERT(W.Rewrite(w, rec, out, used, e) = W.Ok);
+      status := CSV.Next(r, rows, rec, e)
+    END;
+    part.start := 0; part.count := used;
+    IF used > 0 THEN ASSERT(C.WriteAllRange(C.Stdout, out.data, part, sent) = IO.Ok) END;
+    Regions.Reset(rows)
+  UNTIL status # CSV.More;
+  exit := 0;
+  IF status = CSV.Failed THEN
+    ASSERT(C.ErrorLine(CSV.Describe(e)) = IO.Ok); exit := 1
+  END
   RETURN exit
 END main;
 END Main.
 ```
 
-`Next` returns `Ready` for each field and `NeedInput` when it has used up the
-piece. Read the next piece then, and leave `cell` alone: it may hold the first
-part of a field. `Finish` gives the last field, if the file does not end with a
-row ending, and then `End`. Any other status is an error: see
-[what can go wrong](#what-can-go-wrong). The fields before it
-were read correctly; to accept only whole rows, hold them back until `field.last`.
+Given `id,name` and then `1,"open` on the next line, it prints `id,name`
+and then, on standard error, `unclosed quote at line 2, column 3 (record 2,
+field 2)`.
 
-Three things that real files do:
-
-- **Blank lines.** A blank line is a row of one empty field that is not quoted.
-  To skip it, test
-  `field.last & (field.column = 1) & (field.count = 0) & ~field.quoted`
-  before you use the field.
-- **Rows of different widths.** The width you pass to `Reset` is the most a row
-  may have. A shorter row is accepted. To insist on a width, compare it with
-  `field.column` when `field.last` is true.
-- **A byte order mark.** Some Windows programs begin a file with the bytes
-  EF BB BF. They are not part of the first field, and CSV steps over them,
-  unless your separator is one of those three bytes.
-  The writer adds none. Where a program needs one, put the three bytes at the
-  start of `dst` yourself, and begin with `used := 3`.
+The pieces can be cut anywhere, inside a field, a quote or a CR LF: the
+records are the same. The reader keeps only what it has been fed and not yet
+handed back.
 
 ## Reading
 
-```oberon
-PROCEDURE Reset*(VAR s: Scanner; separator: BYTE; maxBytes, maxColumns: INTEGER): BOOLEAN;
-PROCEDURE Next*(VAR s: Scanner; src: ARRAY OF BYTE; VAR pos: INTEGER; limit: INTEGER;
-                VAR scratch: ARRAY OF BYTE; VAR field: Field): INTEGER;
-PROCEDURE Finish*(VAR s: Scanner; VAR field: Field): INTEGER;
-PROCEDURE ErrorAt*(s: Scanner): INTEGER;
-```
+`CSV.Open(r, separator, shape)` starts a reader. `shape` is `CSV.Rectangular`,
+where every record must have as many fields as the first good one, or
+`CSV.Ragged`, where any count goes. `CSV.Close(r)` gives back its memory;
+`DEFER` it.
 
-**`Reset`** starts a new file, whatever the scanner was doing. The separator is
-any byte except a quote, CR or LF: `CSV.Comma` and `CSV.Tab` are named for you.
-`maxBytes` is the longest field you accept, and `scratch` must hold that many
-bytes; 0 accepts only empty fields. `maxColumns` is the widest row you accept, at
-least 1; a large number costs nothing. Arguments it cannot use return FALSE and
-leave the scanner as it was.
+`CSV.Next(r, rows, rec, e)` returns:
 
-**`Next`** reads `src` from `pos` up to, but not including, `limit`, and leaves
-`pos` at the first byte it has not used. `limit` is a position in `src`, not a
-number of bytes. On `Ready`, `scratch` holds the field
-from its first byte, without its quotes, until the next call. On `NeedInput`
-every byte was used. `src` and `scratch` must be different arrays. The scanner
-keeps no reference to either.
+| Status | Meaning |
+|---|---|
+| `CSV.Ready` | `rec` is the next record, made in `rows`. |
+| `CSV.More` | Feed more input, or call `CSV.End`. |
+| `CSV.Done` | After `End`: the input is used up. |
+| `CSV.Failed` | `e` says what is wrong and where. |
+| `CSV.NoRoom` | `rows` refused room. Nothing moved: call again with room. |
 
-**`Finish`** says that the file has ended. It returns the last field if one is
-still open, then `End`. A row ending at the end of the file does not start
-another row. An empty file has no rows.
+A record has `number` (from 1), `at` (its offset, line and column), `lineEnd`
+(`CSV.CrLf`, `CSV.Lf`, or `CSV.NoLineEnd` for a last record without one),
+`count`, and its fields from `first` through each cell's `next`. `CSV.Field(rec, i)`
+gives field `i` from 0, `CSV.Matches(rec, i, s)` compares it, and
+`CSV.FieldAt(rec, i, at)` gives where it starts.
 
-**`Field`** tells where a field was: `row` and `column`, from 1; `start`, the
-position in the file of its first byte, counted from 0 and including an opening
-quote; `count`, its length in `scratch`; `last`, whether it ends its row;
-and `quoted`, whether it was in quotes, which tells `""` from nothing at all.
-
-A quoted field may hold separators, row endings and doubled quotes, each pair of
-which stands for one. Everything else is passed on as it is, spaces, zero bytes
-and any encoding included.
-
-You can copy a `Scanner` to come back to a place in the file. Copy `scratch` with
-it, because it may hold the start of a field.
+A byte order mark at the start is part of the first field, as RFC 4180 has
+it. A blank line is a record of one empty field.
 
 ### What can go wrong
 
-The file is damaged. `ErrorAt` gives the position of the byte that shows it:
+| Kind | Example | Then |
+|---|---|---|
+| `UnclosedQuote` | `a,"b` at the end | stops |
+| `QuoteInField` | `a,b"c` | stops |
+| `TextAfterQuote` | `"a"b` | stops |
+| `BareCarriageReturn` | a CR not followed by LF | stops |
+| `NotUtf8` | a field's bytes are not UTF-8 | moves past the record |
+| `FieldCount` | under `Rectangular`, another count than the first record's | moves past the record |
 
-| Status | What was found there |
-|---|---|
-| `BadQuote` | A quote inside a field that did not start with one, or something other than a separator, a row ending or a second quote after a closing quote |
-| `BadEnding` | A CR without an LF after it, outside quotes |
-| `Unterminated` | The opening quote of a field that is never closed |
+When a fault stops the reader, every later `Next` returns the same fault.
+When it moves past, the next `Next` reads the record after. Where a record
+has both kinds, the first in the text wins. `CSV.Describe(e)` writes it for a
+person: `wrong field count at line 2, column 1 (record 2: 1 found, 2 expected)`.
 
-The file goes past what you asked for. `ErrorAt` gives the position here too:
-
-| Status | What was found there |
-|---|---|
-| `TooLong` | The first byte of a field beyond `maxBytes` |
-| `TooManyColumns` | The separator before a column beyond `maxColumns` |
-
-After any of these, every call returns the same status until `Reset`. To find
-damage alone, choose a generous `maxBytes`, such as 1 MiB, and report `TooLong`
-apart from the first table: such a field was not read to its end. The limit holds for every
-column, also one you do not want.
-
-The call was wrong. `ErrorAt` is -1:
-
-| Status | What to do |
-|---|---|
-| `InvalidRange` | `pos` and `limit` do not lie within `src`. Nothing changed; call again with ones that do |
-| `ShortBuffer` | `scratch` is shorter than `maxBytes`. Nothing changed; call again with a longer one that starts with the same bytes |
-| `InvalidState` | There was no `Reset`, or more input came after `Finish`. Call `Reset` |
+`ReadAll` returns `Done` with every record, or the first fault, a
+`FieldCount` included, with no records.
 
 ## Writing
 
-```oberon
-PROCEDURE Reset*(VAR w: Writer; separator: BYTE; maxColumns: INTEGER): BOOLEAN;
-PROCEDURE Append*(VAR w: Writer; src: ARRAY OF BYTE; start, count: INTEGER;
-                  last: BOOLEAN; VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
-PROCEDURE Finish*(w: Writer): INTEGER;
-```
+`W.Init(w, separator, lineEnd, shape)` starts a writer. `W.Record(w, fields, out, used, e)`
+writes one record as UTF-8 into `out` after its first `used` bytes, and adds
+what it wrote to `used`. `out` is a `Storage.ByteBuffer`: start with `NIL`
+and 0, send `out.data[0, used)` where it goes, set `used` back to 0, and
+`FREE(out)` at the end. The writer replaces `out` with a larger one, holding
+the same bytes, when a record does not fit.
 
-These are in `CSV.Writer`, imported above as `W`.
+A field is quoted when it holds the separator, a quote, a CR or an LF, and
+quotes inside are doubled. A record that is one empty field is written
+`""`, so it is not read back as a blank line. The result is `W.Ok`,
+`W.Failed` (no fields, or under `Rectangular` another count than the first
+record's), or `W.NoRoom` when a larger buffer was refused: then nothing was
+written.
 
-**`Reset`** starts a new file. It takes the same separators as the reader, and
-the widest row you mean to write. Arguments it cannot use return FALSE and leave
-the writer as it was.
-
-**`Append`** adds one field, the `count` bytes of `src` from `start`, to `dst`
-from `used`, and moves `used` past it. It writes the separator, then the field, and
-ends the row with CR LF when `last` is true. It quotes a field that holds the
-separator, a quote, CR or LF. It quotes two more, so that they survive: a field
-that begins with a byte order mark, which readers drop from the start of a file,
-and a row that is one empty field, because many programs skip a blank line.
-`src` and `dst` must be different arrays.
-
-**`Finish`** says whether the file can end here: `Ok`, or `Incomplete` in the
-middle of a row.
-
-When `Append` returns anything but `Ok`, it changed nothing:
-
-| Status | What to do |
-|---|---|
-| `NoSpace` | Write out the first `used` bytes of `dst`, set `used := 0` and append the same field again |
-| `TooManyColumns` | The row is full and this field is not its `last` |
-| `InvalidRange` | `start` and `count` do not lie within `src`, or `used` within `dst` |
-| `InvalidState` | There was no `Reset` |
-
-A field must fit in `dst` whole. Twice its length plus 5 bytes is always enough.
-If `Append` returns `NoSpace` when `used` is 0, `dst` is too short for that field,
-and only a longer one will do.
-
-A status that both modules name has the same value in both.
+`W.Rewrite(w, rec, out, used, e)` writes a record read earlier, ended as the
+writer ends records. `W.CopyRecord(w, rec, out, used, e)` ends it as it ended
+in its input, so a file read and copied record by record under the same
+separator comes back byte for byte where its quoting was already minimal.
 
 ## What it costs
 
-On an AMD Ryzen 5 8645HS, one core reads or writes over 100 MB a second of a
-table whose fields are about 8 bytes long, in a program built with
-`oberon run --release`. Without `--release` it is about a third of that. Each field
-costs something too: a table of single digits is read at about half the speed,
-and one of empty fields at about a quarter. So do quotes inside a field: text
-full of them, such as JSON kept in a cell, is read at down to half the speed.
-Memory does not grow with the file: the benchmarks, which hold a 1 MB table,
-stay under 2 MB however much they process. They are in
-[the repository](https://github.com/frogfishio/oberon-csv/tree/main/benchmarks).
+On one core of an AMD Ryzen machine, a program built with
+`oberon build --release` reads about 7 MB of ordinary CSV a second into
+records, and writes about 24 MB a second. Memory does not grow with the
+file: the benchmarks stay under 2 MB however much they process. The reader
+holds the record it is reading and what was fed after it; the records you
+keep are in your region, and its limit is yours. The library sets
+[no limit of its own](LIMITS.md).
 
-To measure your own machine, set up [as for the tests](#running-the-tests) and
-run this, which reads 500 MB and prints the speed:
+Half of reading is making each field's string. A program that only needs a
+few columns of a wide file still pays for every field.
+
+To measure your own machine, set up [as for the tests](#running-the-tests)
+and run this, which reads 200 MB and prints how much it read; time it with
+your shell:
 
 ```sh
-oberon run --release --member benchmarks/read -- 500
+oberon build --release --member benchmarks/read -o read.bin
+time ./read.bin 200
 ```
 
 `benchmarks/write` does the same for writing.
-
-What you pass to `Reset` limits a field and a row. The arrays you pass limit a
-field too: `scratch` when reading, `dst` when writing. The library sets
-[no limit of its own](LIMITS.md).
 
 ## Running the tests
 
@@ -320,8 +256,11 @@ gritpack sync
 oberon run --member tests
 ```
 
-No output and exit status 0 mean that every test passed. A failure names the
-line that failed.
+It prints how many streams and tables agree, and exits 0. Their expected
+values come from a model of the format in `tests/model/model.py`, which also
+checks itself against RFC 4180's grammar and Python's `csv` module:
+`python3 tests/model/model.py`. `python3 tests/model/emit.py` writes the
+tests again from it.
 
 ## Learn more
 

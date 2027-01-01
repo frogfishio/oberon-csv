@@ -1,0 +1,107 @@
+lock_version = 6
+roots = [
+    "@oberon/csv",
+    "@oberon/csv-bench-read",
+    "@oberon/csv-bench-write",
+    "@oberon/csv-client",
+    "@oberon/csv-copy",
+    "@oberon/csv-demo",
+]
+
+[[packages]]
+name = "@oberon/csv"
+version = "0.2.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+storage_id = "workspace:."
+source = "workspace"
+member = "."
+
+[[packages.dependencies]]
+name = "@oberon/stdlib"
+
+[[packages]]
+name = "@oberon/csv-bench-read"
+version = "0.1.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+storage_id = "workspace:benchmarks/read"
+source = "workspace"
+member = "benchmarks/read"
+
+[[packages.dependencies]]
+name = "@oberon/csv"
+
+[[packages.dependencies]]
+name = "@oberon/stdlib"
+
+[[packages]]
+name = "@oberon/csv-bench-write"
+version = "0.1.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+storage_id = "workspace:benchmarks/write"
+source = "workspace"
+member = "benchmarks/write"
+
+[[packages.dependencies]]
+name = "@oberon/csv"
+
+[[packages.dependencies]]
+name = "@oberon/stdlib"
+
+[[packages]]
+name = "@oberon/csv-client"
+version = "0.1.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+storage_id = "workspace:tests"
+source = "workspace"
+member = "tests"
+
+[[packages.dependencies]]
+name = "@oberon/csv"
+
+[[packages.dependencies]]
+name = "@oberon/stdlib"
+
+[[packages]]
+name = "@oberon/csv-copy"
+version = "0.1.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+storage_id = "workspace:examples/copy"
+source = "workspace"
+member = "examples/copy"
+
+[[packages.dependencies]]
+name = "@oberon/csv"
+
+[[packages.dependencies]]
+name = "@oberon/stdlib"
+
+[[packages]]
+name = "@oberon/csv-demo"
+version = "0.1.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+storage_id = "workspace:examples"
+source = "workspace"
+member = "examples"
+
+[[packages.dependencies]]
+name = "@oberon/csv"
+
+[[packages.dependencies]]
+name = "@oberon/stdlib"
+
+[[packages]]
+name = "@oberon/stdlib"
+version = "1.0.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+storage_id = "01MA7NE4H7F00RB598FR99ANHW"
+capsule_sha256 = "2a319118fa7d03727de170a5d325b6a0bd64a717c2fd8850b1ff6605045effc8"
+source = "registry"
+source_server = "https://get.gritpack.org:443"
+dependencies = []

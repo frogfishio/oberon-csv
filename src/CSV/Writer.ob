@@ -1,113 +1,229 @@
 (* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
 (* SPDX-License-Identifier: MIT *)
-(** Write CSV one whole field at a time, without allocating. *)
-MODULE CSV.Writer;
 
-(* A name this module shares with CSV has the same value there. *)
+(** Writing CSV records as UTF-8 bytes, RFC 4180's way, onto the end of a
+    byte buffer of yours, which the writer grows as it needs.
+
+      W.Init(w, ",", CSV.CrLf, CSV.Rectangular);
+      out := NIL; used := 0;                       (* the buffer, and its bytes in use *)
+      fields[0] := "Hopper, Grace"; fields[1] := "It can do \"anything\"";
+      status := W.Record(w, fields, out, used, e); (* "Hopper, Grace","It can do ""anything""" *)
+      status := W.Rewrite(w, rec, out, used, e);   (* a record read earlier *)
+      ... send out.data[0, used) and set used to 0 to start again ...
+      FREE(out);
+
+    A field is quoted when it holds the separator, a quote, CR or LF, and a
+    quote inside it is doubled. A record of one empty field is written "",
+    since a bare empty line reads back as a different record. Every other
+    field is written as it is, spaces included. So records of one field at
+    least, written and read back under the same separator, are the same
+    records; and a text this writer wrote, read and copied again, is the
+    same text.
+
+    Each call writes one whole record or nothing: a call that fails leaves
+    out[0, used), used and the writer as they were. The buffer is yours:
+    the writer only replaces it with a larger one holding the same bytes. *)
+MODULE CSV.Writer;
+IMPORT CSV, Storage, U := Text.UTF8;
+
 CONST
-  Ok* = 0; InvalidRange* = 3; InvalidState* = 4;
-  TooManyColumns* = 10; NoSpace* = 11; Incomplete* = 12;
+  Ok* = 0;
+  Failed* = CSV.Failed;   (** e says why *)
+  NoRoom* = CSV.NoRoom;   (** a larger buffer was refused; nothing was written *)
+
+  (* The most bytes one rune takes when written: four, as UTF-8. A quote,
+     doubled, takes two. *)
+  Widest = 4;
 
 TYPE
-(** One file being written. Reset starts it. *)
-Writer* = RECORD
-  active: BOOLEAN;
-  separator: BYTE;
-  columns, prior: INTEGER
-END;
+  Writer* = RECORD
+    separator, lineEnd, shape: INTEGER;
+    expected, written: INTEGER   (* expected < 0: not set yet *)
+  END;
 
-(** Start a new file. separator is any byte but a quote, CR or LF, and
-    maxColumns the widest row to write. Returns FALSE, and leaves w as it was,
-    for arguments it cannot use. *)
-PROCEDURE Reset*(VAR w: Writer; separator: BYTE; maxColumns: INTEGER): BOOLEAN;
+(** A writer that has written nothing: fields separated by separator (a
+    programming error traps when it isn't one ASCII character, or is a
+    quote, CR or LF), records ended with lineEnd (CSV.CrLf or CSV.Lf), of
+    shape CSV.Rectangular or CSV.Ragged. *)
+PROCEDURE Init*(VAR w: Writer; separator: CHAR; lineEnd, shape: INTEGER);
+BEGIN
+  ASSERT((lineEnd = CSV.CrLf) OR (lineEnd = CSV.Lf));
+  ASSERT((shape = CSV.Rectangular) OR (shape = CSV.Ragged));
+  w.separator := CSV.SeparatorOf(separator); w.lineEnd := lineEnd; w.shape := shape;
+  w.expected := -1; w.written := 0
+END Init;
+
+(* Whether a record of count fields can be written; e says why not. *)
+PROCEDURE Admit(VAR w: Writer; count: INTEGER; VAR e: CSV.Error): BOOLEAN;
 VAR ok: BOOLEAN;
 BEGIN
-  ok := (separator # 34) & (separator # 13) & (separator # 10) & (maxColumns > 0);
-  IF ok THEN
-    w.active := TRUE; w.separator := separator; w.columns := maxColumns; w.prior := 0
+  ok := FALSE;
+  e.at.offset := 0; e.at.line := 0; e.at.column := 0;
+  e.record := w.written + 1; e.field := 0; e.expected := 0; e.found := 0;
+  IF count = 0 THEN e.kind := CSV.NoFields
+  ELSIF (w.shape = CSV.Rectangular) & (w.expected >= 0) & (w.expected # count) THEN
+    e.kind := CSV.FieldCount; e.expected := w.expected; e.found := count
+  ELSE ok := TRUE
   END
-RETURN ok
-END Reset;
+  RETURN ok
+END Admit;
 
-(* Take n from room. The whole length is never added up, so it cannot overflow. *)
-PROCEDURE Reserve(VAR room: INTEGER; n: INTEGER; VAR fits: BOOLEAN);
-BEGIN
-  IF room < n THEN fits := FALSE ELSE DEC(room, n) END
-END Reserve;
+(* Makes out hold at least need bytes, keeping its first used ones, growing
+   to twice its size when that is more. FALSE, out unchanged, when refused. *)
+PROCEDURE Reserve(VAR out: Storage.ByteBuffer; used, need: INTEGER): BOOLEAN;
+VAR fresh: Storage.ByteBuffer; size: INTEGER; ok: BOOLEAN;
 
-(* Whether b is byte number k, from 0, of a byte order mark. *)
-PROCEDURE IsMark(k: INTEGER; b: BYTE): BOOLEAN;
-BEGIN
-  RETURN (k = 0) & (b = 239) OR (k = 1) & (b = 187) OR (k = 2) & (b = 191)
-END IsMark;
+  PROCEDURE Copy(src: ARRAY OF BYTE; VAR dst: ARRAY OF BYTE);
+  BEGIN
+    dst := src
+  END Copy;
 
-PROCEDURE BeginsWithMark(src: ARRAY OF BYTE; start, count: INTEGER): BOOLEAN;
-VAR k: INTEGER; whole: BOOLEAN;
 BEGIN
-  k := 0; whole := FALSE;
-  WHILE (k < count) & IsMark(k, src[start+k]) DO whole := src[start+k] = 191; INC(k) END
-RETURN whole
-END BeginsWithMark;
-
-(** Add one field, count bytes of src from start, to dst at used, and move used
-    past it. last ends the row. It is quoted only if it holds the separator, a
-    quote, CR or LF, begins with a byte order mark, or is all there is in its
-    row and empty. Anything but Ok changed nothing. NoSpace: write out the first
-    used bytes of dst, set used to 0 and append the field again; 2 * count + 5
-    bytes always hold it. src and dst must be different arrays. *)
-PROCEDURE Append*(VAR w: Writer; src: ARRAY OF BYTE; start, count: INTEGER;
-                  last: BOOLEAN; VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
-VAR i, room, status: INTEGER; b: BYTE; quote, fits: BOOLEAN;
-BEGIN
-  IF ~w.active THEN status := InvalidState
-  ELSIF (start < 0) OR (start > LEN(src)) OR (count < 0) OR (count > LEN(src) - start)
-        OR (used < 0) OR (used > LEN(dst)) THEN status := InvalidRange
-  ELSIF ~last & (w.prior = w.columns - 1) THEN status := TooManyColumns
-  ELSE
-    (* A row that is one empty field is written "", because a blank line is
-       a row that many readers skip. A byte order mark is quoted, because at the
-       start of a file readers take it away. *)
-    room := LEN(dst) - used; fits := TRUE; quote := last & (w.prior = 0) & (count = 0);
-    IF BeginsWithMark(src, start, count) THEN quote := TRUE END;
-    Reserve(room, count, fits);
-    IF w.prior > 0 THEN Reserve(room, 1, fits) END;
-    IF last THEN Reserve(room, 2, fits) END;
-    i := 0;
-    WHILE (i < count) & fits DO
-      b := src[start+i];
-      IF (b = w.separator) OR (b = 34) OR (b = 13) OR (b = 10) THEN quote := TRUE END;
-      IF b = 34 THEN Reserve(room, 1, fits) END;
-      INC(i)
-    END;
-    IF quote THEN Reserve(room, 2, fits) END;
-    IF ~fits THEN status := NoSpace
-    ELSE
-      IF w.prior > 0 THEN dst[used] := w.separator; INC(used) END;
-      IF quote THEN dst[used] := 34; INC(used) END;
-      i := 0;
-      WHILE i < count DO
-        b := src[start+i]; dst[used] := b; INC(used);
-        IF b = 34 THEN dst[used] := b; INC(used) END;
-        INC(i)
-      END;
-      IF quote THEN dst[used] := 34; INC(used) END;
-      IF last THEN
-        dst[used] := 13; dst[used+1] := 10; INC(used, 2); w.prior := 0
-      ELSE INC(w.prior)
-      END;
-      status := Ok
+  ok := TRUE;
+  IF (out = NIL) OR (LEN(out.data) < need) THEN
+    size := need;
+    IF (out # NIL) & (2 * LEN(out.data) > size) THEN size := 2 * LEN(out.data) END;
+    fresh := Storage.NewBytes(size);
+    ok := fresh # NIL;
+    IF ok THEN
+      IF used > 0 THEN Copy(WINDOW(out.data, 0, used), WINDOW(fresh.data, 0, used)) END;
+      FREE(out); out := fresh
     END
   END
-RETURN status
-END Append;
+  RETURN ok
+END Reserve;
 
-(** Ok if the file can end here, Incomplete in the middle of a row. *)
-PROCEDURE Finish*(w: Writer): INTEGER;
-VAR status: INTEGER;
+(* Writes s at dst[at] as a field: its runes as UTF-8, quoted when it must
+   be, its quotes doubled. alone: the record's only field. Where it ends.
+   It is written one byte on, with quotes doubled, while finding whether it
+   needs quotes; then it gets them, or moves back the byte. *)
+PROCEDURE Field(VAR dst: ARRAY OF BYTE; at: INTEGER; s: STRING; separator: INTEGER;
+                alone: BOOLEAN): INTEGER;
+VAR i, pos, c, status: INTEGER; quote: BOOLEAN;
 BEGIN
-  IF ~w.active THEN status := InvalidState
-  ELSIF w.prior # 0 THEN status := Incomplete
-  ELSE status := Ok END
-RETURN status
-END Finish;
+  pos := at + 1; quote := alone & (LEN(s) = 0);
+  FOR i := 0 TO LEN(s) - 1 DO
+    c := ORD(s[i]);
+    IF c < 80H THEN
+      dst[pos] := c; INC(pos);
+      IF c = 22H THEN dst[pos] := c; INC(pos); quote := TRUE
+      ELSIF (c = separator) OR (c = 0DH) OR (c = 0AH) THEN quote := TRUE
+      END
+    ELSE status := U.Encode(dst, pos, c); ASSERT(status = U.Ok)
+    END
+  END;
+  IF quote THEN dst[at] := 22H; dst[pos] := 22H; INC(pos)
+  ELSE
+    FOR i := at + 1 TO pos - 1 DO dst[i - 1] := dst[i] END;
+    DEC(pos)
+  END
+  RETURN pos
+END Field;
+
+(* Writes the separator before every field but the first, and the line
+   end after the last. *)
+PROCEDURE Between(VAR dst: ARRAY OF BYTE; at, separator: INTEGER): INTEGER;
+BEGIN
+  dst[at] := separator
+  RETURN at + 1
+END Between;
+
+PROCEDURE Ending(VAR dst: ARRAY OF BYTE; at, lineEnd: INTEGER): INTEGER;
+BEGIN
+  IF lineEnd = CSV.CrLf THEN dst[at] := 0DH; dst[at + 1] := 0AH; at := at + 2
+  ELSIF lineEnd = CSV.Lf THEN dst[at] := 0AH; at := at + 1
+  END
+  RETURN at
+END Ending;
+
+(* The most bytes a record of these fields can take. *)
+PROCEDURE Most(fields: ARRAY OF STRING): INTEGER;
+VAR i, n: INTEGER;
+BEGIN
+  n := 2;
+  FOR i := 0 TO LEN(fields) - 1 DO n := n + Widest * LEN(fields[i]) + 3 END
+  RETURN n
+END Most;
+
+PROCEDURE Check(out: Storage.ByteBuffer; used: INTEGER);
+BEGIN
+  ASSERT((used = 0) OR (out # NIL) & (used > 0) & (used <= LEN(out.data)))
+END Check;
+
+(* Counts a record written. *)
+PROCEDURE Count(VAR w: Writer; count: INTEGER);
+BEGIN
+  IF w.expected < 0 THEN w.expected := count END;
+  INC(w.written)
+END Count;
+
+(** Appends one record of fields to out after its used bytes, ended with
+    the writer's line end, and adds the bytes written to used. Failed with
+    NoFields for no fields, and under Rectangular with FieldCount for
+    another count than the first record's (e.at.line is 0, e.record is the
+    records written so far plus one). NoRoom when a larger buffer is
+    refused. A used outside out's bytes is a programming error and traps. *)
+PROCEDURE Record*(VAR w: Writer; fields: ARRAY OF STRING; VAR out: Storage.ByteBuffer;
+                  VAR used: INTEGER; VAR e: CSV.Error): INTEGER;
+VAR status, i, pos: INTEGER;
+BEGIN
+  Check(out, used);
+  status := Failed;
+  IF Admit(w, LEN(fields), e) THEN
+    IF Reserve(out, used, used + Most(fields)) THEN
+      pos := used;
+      FOR i := 0 TO LEN(fields) - 1 DO
+        IF i > 0 THEN pos := Between(out.data, pos, w.separator) END;
+        pos := Field(out.data, pos, fields[i], w.separator, LEN(fields) = 1)
+      END;
+      used := Ending(out.data, pos, w.lineEnd);
+      Count(w, LEN(fields)); status := Ok
+    ELSE status := NoRoom
+    END
+  END
+  RETURN status
+END Record;
+
+(* Appends rec's fields as one record ended with ending. *)
+PROCEDURE Fields(VAR w: Writer; rec: CSV.Record; ending: INTEGER; VAR out: Storage.ByteBuffer;
+                 VAR used: INTEGER; VAR e: CSV.Error): INTEGER;
+VAR status, most, pos: INTEGER; f: CSV.Cell;
+BEGIN
+  Check(out, used);
+  status := Failed;
+  IF Admit(w, rec.count, e) THEN
+    most := 2; f := rec.first;
+    WHILE f # NIL DO most := most + Widest * LEN(f.value) + 3; f := f.next END;
+    IF Reserve(out, used, used + most) THEN
+      pos := used; f := rec.first;
+      WHILE f # NIL DO
+        IF f # rec.first THEN pos := Between(out.data, pos, w.separator) END;
+        pos := Field(out.data, pos, f.value, w.separator, rec.count = 1);
+        f := f.next
+      END;
+      used := Ending(out.data, pos, ending);
+      Count(w, rec.count); status := Ok
+    ELSE status := NoRoom
+    END
+  END
+  RETURN status
+END Fields;
+
+(** Appends rec, read earlier, as Record would its fields, ended with the
+    writer's line end. Fails as Record does. *)
+PROCEDURE Rewrite*(VAR w: Writer; rec: CSV.Record; VAR out: Storage.ByteBuffer;
+                   VAR used: INTEGER; VAR e: CSV.Error): INTEGER;
+  RETURN Fields(w, rec, w.lineEnd, out, used, e)
+END Rewrite;
+
+(** Appends rec, read earlier, as Record would its fields, ended as rec
+    ended in its input: with its own line end, whatever the writer's, and
+    with none for a last record that had none. So a text, read and copied
+    record by record under the same separator, comes back byte for byte
+    when its fields needed no other quoting. Fails as Record does. *)
+PROCEDURE CopyRecord*(VAR w: Writer; rec: CSV.Record; VAR out: Storage.ByteBuffer;
+                      VAR used: INTEGER; VAR e: CSV.Error): INTEGER;
+  RETURN Fields(w, rec, rec.lineEnd, out, used, e)
+END CopyRecord;
+
 END CSV.Writer.

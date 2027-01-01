@@ -1,42 +1,12 @@
 (* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
 (* SPDX-License-Identifier: MIT *)
 MODULE Main;
-(* Write as many megabytes of CSV as the argument says, into one buffer used
-   again and again, the way a program fills and sends one. *)
-IMPORT CSV, W := CSV.Writer, Process, Text, Time, IO, C := IO.Console;
+(* Write as many megabytes of CSV as the argument says, a megabyte at a
+   time into one buffer used again and again, the way a program fills and
+   sends one. The bar measures the time and memory it takes. *)
+IMPORT CSV, W := CSV.Writer, Storage, Process, Text, IO, C := IO.Console;
 
 CONST Megabyte = 1000000;
-VAR table: ARRAY Megabyte OF BYTE; size: INTEGER;
-    cells: ARRAY 6 OF ARRAY 32 OF BYTE; counts: ARRAY 6 OF INTEGER;
-
-PROCEDURE Cell(column: INTEGER; value: STRING);
-VAR bytes: BYTES; i: INTEGER;
-BEGIN
-  bytes := Text.Encode(value); counts[column] := LEN(bytes);
-  FOR i := 0 TO LEN(bytes) - 1 DO cells[column][i] := bytes[i] END
-END Cell;
-
-(* An order as shops export it: numbers, dates, an empty cell, and text that
-   needs quoting. *)
-PROCEDURE Prepare;
-BEGIN
-  Cell(0, "10293"); Cell(1, "Smith, John"); Cell(2, "2026-12-20");
-  Cell(3, "said \"hi\""); Cell(4, ""); Cell(5, "41.50")
-END Prepare;
-
-(* Fill the table with whole rows until no more fit. *)
-PROCEDURE Fill(VAR w: W.Writer);
-VAR column, status: INTEGER;
-BEGIN
-  size := 0; status := W.Ok;
-  WHILE (status = W.Ok) & (size < Megabyte - 100) DO
-    column := 0;
-    WHILE (column < 6) & (status = W.Ok) DO
-      status := W.Append(w, cells[column], 0, counts[column], column = 5, table, size); INC(column)
-    END
-  END;
-  ASSERT((status = W.Ok) & (W.Finish(w) = W.Ok))
-END Fill;
 
 PROCEDURE Amount(): INTEGER;
 VAR text: STRING; value, at: INTEGER;
@@ -46,20 +16,31 @@ BEGIN
   RETURN value
 END Amount;
 
-PROCEDURE Report(megabytes: INTEGER; clock: Time.Clock; start: Time.Instant);
-VAR took: Time.Duration; ms: INTEGER;
+(* Orders as shops export them: numbers, dates, an empty cell, and text
+   that needs quoting. Each megabyte of whole records goes into one buffer,
+   emptied after it as a program sends it. *)
+PROCEDURE Write(times: INTEGER);
+VAR w: W.Writer; out: Storage.ByteBuffer; e: CSV.Error; row: ARRAY 6 OF STRING;
+    i, used, records: INTEGER;
 BEGIN
-  ASSERT(Time.Since(clock, start, took)); ms := Time.InMilliseconds(took) + 1;
-  ASSERT(C.PrintLine(Text.FromInt(megabytes * 1000 DIV ms) + " MB a second") = IO.Ok)
-END Report;
+  W.Init(w, ",", CSV.CrLf, CSV.Rectangular);
+  row[0] := "10293"; row[1] := "Smith, John"; row[2] := "2026-12-20";
+  row[3] := "said \"hi\""; row[4] := ""; row[5] := "41.50";
+  records := 0; out := NIL;
+  FOR i := 1 TO times DO
+    used := 0;
+    WHILE used < Megabyte DO ASSERT(W.Record(w, row, out, used, e) = W.Ok); INC(records) END
+  END;
+  FREE(out);
+  ASSERT(records > 0)
+END Write;
 
-PROCEDURE main(): INTEGER;
-VAR w: W.Writer; clock: Time.Clock; start: Time.Instant; i, n: INTEGER;
+PROCEDURE main*(): INTEGER;
+VAR n: INTEGER;
 BEGIN
-  Prepare; ASSERT(W.Reset(w, CSV.Comma, 6)); n := Amount();
-  Time.System(clock); Time.Now(clock, start);
-  FOR i := 1 TO n DO Fill(w) END;
-  Report(n, clock, start);
+  n := Amount();
+  Write(n);
+  ASSERT(C.PrintLine(Text.FromInt(n) + " MB") = IO.Ok)
   RETURN 0
 END main;
 END Main.
